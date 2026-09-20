@@ -6,19 +6,28 @@ import {
 } from './constants';
 
 describe('Cottage system prompts', () => {
-  it('keeps the browser-agent runtime boundary in every public mode', () => {
+  it('projects the injected host boundary in every public mode', () => {
+    const host = {
+      hostKind: 'node',
+      files: ['Node 文件系统端口'],
+      scripts: ['受策略约束的 Node 工具端口'],
+      network: ['本地服务网络端口'],
+      verification: ['Node 验证 provider'],
+      capturedAt: 1,
+    } as const;
     const prompts = [
-      buildCottageSystemPrompt(undefined),
-      buildCottagePlanSystemPrompt(undefined),
-      buildCottageTaskSystemPrompt(undefined),
+      buildCottageSystemPrompt(undefined, undefined, undefined, undefined, '', '', host),
+      buildCottagePlanSystemPrompt(undefined, undefined, undefined, undefined, '', '', [], host),
+      buildCottageTaskSystemPrompt(undefined, undefined, undefined, undefined, '', '', host),
     ];
 
     for (const prompt of prompts) {
       expect(prompt).toContain('运行时身份与能力边界：');
-      expect(prompt).toContain('当前实际可用的能力，以本回合注入的工具');
-      expect(prompt).toContain('没有 Shell、PowerShell、命令行');
-      expect(prompt).toContain('不得臆造工具、权限、文件、命令、执行结果或外部访问');
-      expect(prompt).toContain('浏览器隔离 Worker');
+      expect(prompt).toContain('当前宿主：node');
+      expect(prompt).toContain('Agent 核心不依赖浏览器');
+      expect(prompt).toContain('受策略约束的 Node 工具端口');
+      expect(prompt).toContain('不得臆造工具、权限、命令、执行结果或外部访问');
+      expect(prompt).not.toContain('浏览器隔离 Worker');
       expect(prompt).not.toContain('- - 即使可用 runScript');
     }
   });

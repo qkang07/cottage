@@ -106,7 +106,7 @@ export const useTaskStore = defineStore('task', () => {
     if (taskId && !runningTaskId.value) {
       const state = await loadTaskState(taskId);
       if (state?.chatSessionId && state.chatSessionId !== agentStore.activeChatId) {
-        await agentStore.switchChat(state.chatSessionId);
+        await agentStore.switchChat(state.chatSessionId, { eager: true });
       }
     }
     await refreshTasks();

@@ -23,12 +23,14 @@ export const deleteSessionStoreFiles = async (sessionId: string): Promise<void> 
       // ignore
     }
   }
-  try {
-    await workspace.deleteCottagePath(
-      `sessions/${sessionId}/change-baselines`,
-      { recursive: true },
-    );
-  } catch {
-    // 旧会话或从未产生文件改动时目录不存在。
+  for (const relative of [
+    `sessions/${sessionId}/change-baselines`,
+    `sessions/${sessionId}/runtime`,
+  ]) {
+    try {
+      await workspace.deleteCottagePath(relative, { recursive: true });
+    } catch {
+      // 旧会话或从未产生对应数据时目录不存在。
+    }
   }
 };

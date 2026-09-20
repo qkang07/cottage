@@ -126,7 +126,7 @@ const createSubmitPlanTool = (
     {
       name: 'submitPlan',
       description:
-        '提交版本化计划供用户批准。新计划省略 baseRevision 或传 0；修订已有计划时传当前正整数 revision。计划必须声明允许写入的路径前缀、依赖关系和基于当前浏览器能力的验收标准；不得填写 npm/build/tsc 等未注册命令。',
+        '提交版本化计划供用户批准。新计划省略 baseRevision 或传 0；修订已有计划时传当前正整数 revision。计划必须声明允许写入的路径前缀、依赖关系和基于当前宿主能力快照的验收标准；不得填写 npm/build/tsc 等未注册命令。',
       schema: z.object({
         planId: z.string().optional(),
         baseRevision: z.number().int().nonnegative().optional(),
@@ -218,7 +218,7 @@ export const createPlanTools = (
     {
       name: 'completePlanRun',
       description:
-        '全部步骤实现后请求完成计划。只有充分的浏览器机器验证通过时才自动完成，否则进入等待用户验收。',
+        '全部步骤实现后请求完成计划。只有当前宿主提供的充分机器验证通过时才自动完成，否则进入等待用户验收。',
       schema: z.object({ summary: z.string().min(1) }),
     },
   ),

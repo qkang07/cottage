@@ -5,6 +5,8 @@ export interface StagedEntry {
   path: string;
   /** 写入前磁盘内容（新建文件时为空串） */
   before: string;
+  /** 捕获 before 时的稳定内容摘要，用于提交前冲突检查。 */
+  beforeHash: string;
   /** 写入后内容（删除时无意义） */
   after: string;
   /** 是否为新建文件（写入前磁盘不存在） */
@@ -20,6 +22,15 @@ const STAGE_CONTENT_MAX_BYTES = 256 * 1024;
 
 const withinContentLimit = (text: string): boolean =>
   text.length <= STAGE_CONTENT_MAX_BYTES;
+
+export const stagingContentHash = (text: string): string => {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `fnv1a32:${(hash >>> 0).toString(16).padStart(8, '0')}`;
+};
 
 /**
  * 内存暂存区：本回合内所有写工具的改动先落此处，不触磁盘。
@@ -77,6 +88,7 @@ export class StagingStore {
     const entry: StagedEntry = {
       path: normalized,
       before: beforeHas ? before : '',
+      beforeHash: stagingContentHash(beforeHas ? before : ''),
       after: limitOk ? after : '',
       created: !beforeHas,
       deleted: false,
@@ -86,6 +98,7 @@ export class StagingStore {
     const existing = this.entries.get(normalized);
     if (existing) {
       entry.before = existing.before;
+      entry.beforeHash = existing.beforeHash;
       entry.created = existing.created;
       entry.deleted = false;
       entry.approved = false;
@@ -102,6 +115,8 @@ export class StagingStore {
     const entry: StagedEntry = {
       path: normalized,
       before: existing?.before ?? (beforeHas ? before : ''),
+      beforeHash:
+        existing?.beforeHash ?? stagingContentHash(beforeHas ? before : ''),
       after: '',
       created: existing?.created ?? !beforeHas,
       deleted: true,
@@ -151,6 +166,7 @@ export class StagingStore {
       this.entries.set(path, {
         path,
         before: raw.before ?? '',
+        beforeHash: raw.beforeHash ?? stagingContentHash(raw.before ?? ''),
         after: raw.after ?? '',
         created: Boolean(raw.created),
         deleted: Boolean(raw.deleted),

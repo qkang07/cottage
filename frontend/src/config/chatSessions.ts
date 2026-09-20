@@ -205,7 +205,26 @@ const saveChatSessionsIndex = async (index: ChatSessionsIndex) => {
   await workspace.writeCottageJson(COTTAGE_CHATS_INDEX_FILE, index);
 };
 
-export const loadChatSessionsIndex = async (): Promise<ChatSessionsIndex> => {
+let sessionIndexQueue = Promise.resolve();
+async function withSessionIndexLock<T>(task: () => Promise<T>): Promise<T> {
+  const manager = typeof navigator === 'undefined' ? undefined : navigator.locks;
+  if (manager) {
+    return manager.request('open-cottage:chat-session-index:v1', task);
+  }
+  const previous = sessionIndexQueue;
+  let release!: () => void;
+  sessionIndexQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    return await task();
+  } finally {
+    release();
+  }
+}
+
+const loadChatSessionsIndexUnlocked = async (): Promise<ChatSessionsIndex> => {
   if (!workspace.isOpen) return emptyIndex();
 
   const stored = await workspace.readCottageJson<ChatSessionsIndex>(
@@ -239,6 +258,11 @@ export const loadChatSessionsIndex = async (): Promise<ChatSessionsIndex> => {
   }
 
   return emptyIndex();
+};
+
+export const loadChatSessionsIndex = async (): Promise<ChatSessionsIndex> => {
+  if (!workspace.isOpen) return emptyIndex();
+  return withSessionIndexLock(loadChatSessionsIndexUnlocked);
 };
 
 const emptySnapshot = (): ChatSessionSnapshot => ({
@@ -343,9 +367,11 @@ export const createChatSession = async (
     // ignore
   }
 
-  const index = await loadChatSessionsIndex();
-  // 空会话只设为当前活跃，不写入历史列表（有用户输入后再列入）
-  await saveChatSessionsIndex({ activeId: meta.id, sessions: index.sessions });
+  await withSessionIndexLock(async () => {
+    const index = await loadChatSessionsIndexUnlocked();
+    // 空会话只设为当前活跃，不写入历史列表（有用户输入后再列入）
+    await saveChatSessionsIndex({ activeId: meta.id, sessions: index.sessions });
+  });
   return meta;
 };
 
@@ -358,53 +384,59 @@ const chatSessionFileExists = async (sessionId: string): Promise<boolean> => {
 export const chatSessionExists = chatSessionFileExists;
 
 export const setActiveChatSession = async (sessionId: string): Promise<void> => {
-  const index = await loadChatSessionsIndex();
-  const listed = index.sessions.some((s) => s.id === sessionId);
-  if (!listed && !(await chatSessionFileExists(sessionId))) {
-    throw new Error('会话不存在');
-  }
-  await saveChatSessionsIndex({ ...index, activeId: sessionId });
+  await withSessionIndexLock(async () => {
+    const index = await loadChatSessionsIndexUnlocked();
+    const listed = index.sessions.some((s) => s.id === sessionId);
+    if (!listed && !(await chatSessionFileExists(sessionId))) {
+      throw new Error('会话不存在');
+    }
+    await saveChatSessionsIndex({ ...index, activeId: sessionId });
+  });
 };
 
 /**
  * 确保会话已进入历史列表（首次有用户输入时调用）。
- * 已在列表中则仅更新 meta。
+ * 已在列表中的会话仅在明确标记为有新内容时更新活动时间。
  */
 export const ensureChatSessionListed = async (
   sessionId: string,
   patch?: Partial<Pick<ChatSessionMeta, 'title'>>,
+  options?: { updateActivity?: boolean },
 ): Promise<ChatSessionMeta | null> => {
   if (!workspace.isOpen) return null;
 
-  const index = await loadChatSessionsIndex();
-  const now = Date.now();
-  const existing = index.sessions.find((s) => s.id === sessionId);
+  return withSessionIndexLock(async () => {
+    const index = await loadChatSessionsIndexUnlocked();
+    const now = Date.now();
+    const existing = index.sessions.find((s) => s.id === sessionId);
 
-  if (existing) {
-    const updated: ChatSessionMeta = {
-      ...existing,
-      ...patch,
+    if (existing) {
+      const updated: ChatSessionMeta = {
+        ...existing,
+        ...patch,
+        // 仅新增对话内容才改变历史排序；查看、挂载和标题精简不应把会话置顶。
+        updatedAt: options?.updateActivity ? now : existing.updatedAt,
+      };
+      const sessions = sortChatSessions(
+        index.sessions.map((s) => (s.id === sessionId ? updated : s)),
+      );
+      await saveChatSessionsIndex({ ...index, sessions });
+      return updated;
+    }
+
+    const meta: ChatSessionMeta = {
+      id: sessionId,
+      title: patch?.title ?? '新对话',
+      createdAt: now,
       updatedAt: now,
     };
-    const sessions = sortChatSessions(
-      index.sessions.map((s) => (s.id === sessionId ? updated : s)),
+    const sessions = sortChatSessions([meta, ...index.sessions]).slice(
+      0,
+      MAX_CHAT_SESSIONS,
     );
     await saveChatSessionsIndex({ ...index, sessions });
-    return updated;
-  }
-
-  const meta: ChatSessionMeta = {
-    id: sessionId,
-    title: patch?.title ?? '新对话',
-    createdAt: now,
-    updatedAt: now,
-  };
-  const sessions = sortChatSessions([meta, ...index.sessions]).slice(
-    0,
-    MAX_CHAT_SESSIONS,
-  );
-  await saveChatSessionsIndex({ ...index, sessions });
-  return meta;
+    return meta;
+  });
 };
 
 /** 设置会话置顶状态（不改动 updatedAt） */
@@ -414,40 +446,45 @@ export const setChatSessionPinned = async (
 ): Promise<ChatSessionMeta | null> => {
   if (!workspace.isOpen) return null;
 
-  const index = await loadChatSessionsIndex();
-  const existing = index.sessions.find((s) => s.id === sessionId);
-  if (!existing) return null;
+  return withSessionIndexLock(async () => {
+    const index = await loadChatSessionsIndexUnlocked();
+    const existing = index.sessions.find((s) => s.id === sessionId);
+    if (!existing) return null;
 
-  const updated: ChatSessionMeta = {
-    id: existing.id,
-    title: existing.title,
-    createdAt: existing.createdAt,
-    updatedAt: existing.updatedAt,
-    ...(pinned ? { pinned: true } : {}),
-  };
-  const sessions = sortChatSessions(
-    index.sessions.map((s) => (s.id === sessionId ? updated : s)),
-  );
-  await saveChatSessionsIndex({ ...index, sessions });
-  return updated;
+    const updated: ChatSessionMeta = {
+      id: existing.id,
+      title: existing.title,
+      createdAt: existing.createdAt,
+      updatedAt: existing.updatedAt,
+      ...(pinned ? { pinned: true } : {}),
+    };
+    const sessions = sortChatSessions(
+      index.sessions.map((s) => (s.id === sessionId ? updated : s)),
+    );
+    await saveChatSessionsIndex({ ...index, sessions });
+    return updated;
+  });
 };
 
 export const touchChatSession = async (
   sessionId: string,
   patch: Partial<Pick<ChatSessionMeta, 'title'>>,
-): Promise<ChatSessionMeta | null> => ensureChatSessionListed(sessionId, patch);
+): Promise<ChatSessionMeta | null> =>
+  ensureChatSessionListed(sessionId, patch, { updateActivity: true });
 
 /** 删除会话文件并从历史索引中移除 */
 export const deleteChatSession = async (sessionId: string): Promise<void> => {
   if (!workspace.isOpen) return;
 
-  const index = await loadChatSessionsIndex();
-  const sessions = sortChatSessions(
-    index.sessions.filter((s) => s.id !== sessionId),
-  );
-  const activeId =
-    index.activeId === sessionId ? (sessions[0]?.id ?? null) : index.activeId;
-  await saveChatSessionsIndex({ activeId, sessions });
+  await withSessionIndexLock(async () => {
+    const index = await loadChatSessionsIndexUnlocked();
+    const sessions = sortChatSessions(
+      index.sessions.filter((s) => s.id !== sessionId),
+    );
+    const activeId =
+      index.activeId === sessionId ? (sessions[0]?.id ?? null) : index.activeId;
+    await saveChatSessionsIndex({ activeId, sessions });
+  });
 
   try {
     await deleteSessionStoreFiles(sessionId);
@@ -470,78 +507,80 @@ export const formatSessionTime = (timestamp: number) => {
 export const repairChatSessionsIndex = async (): Promise<ChatSessionsIndex> => {
   if (!workspace.isOpen) return emptyIndex();
 
-  await workspace.ensureCottageDir();
+  return withSessionIndexLock(async () => {
+    await workspace.ensureCottageDir();
 
-  const index = await loadChatSessionsIndex();
+    const index = await loadChatSessionsIndexUnlocked();
 
-  const listed: ChatSessionMeta[] = [];
-  for (const session of index.sessions) {
-    const exists = await sessionStoreExists(session.id);
-    if (!exists) {
-      // 历史列表中的会话文件丢失：不再补空文件，直接丢弃该项
-      continue;
-    }
-    const history = await loadSessionHistory(session.id);
-    if (!sessionHasUserInput(history)) {
-      // 无用户输入：不计入历史，删除残留文件（若仍是 active 则保留文件供当前会话使用）
-      if (index.activeId !== session.id) {
-        try {
-          await deleteSessionStoreFiles(session.id);
-        } catch {
-          // ignore
+    const listed: ChatSessionMeta[] = [];
+    for (const session of index.sessions) {
+      const exists = await sessionStoreExists(session.id);
+      if (!exists) {
+        // 历史列表中的会话文件丢失：不再补空文件，直接丢弃该项
+        continue;
+      }
+      const history = await loadSessionHistory(session.id);
+      if (!sessionHasUserInput(history)) {
+        // 无用户输入：不计入历史，删除残留文件（若仍是 active 则保留文件供当前会话使用）
+        if (index.activeId !== session.id) {
+          try {
+            await deleteSessionStoreFiles(session.id);
+          } catch {
+            // ignore
+          }
         }
+        continue;
       }
-      continue;
+      // 旧版本曾把引用占位符直接截成标题；启动修复时根据真实历史重建一次。
+      listed.push(
+        REF_TITLE_RE.test(session.title)
+          ? { ...session, title: fallbackTitleFromHistory(history) }
+          : session,
+      );
     }
-    // 旧版本曾把引用占位符直接截成标题；启动修复时根据真实历史重建一次。
-    listed.push(
-      REF_TITLE_RE.test(session.title)
-        ? { ...session, title: fallbackTitleFromHistory(history) }
-        : session,
-    );
-  }
 
-  let activeId = index.activeId;
-  if (activeId) {
-    const activeListed = listed.some((s) => s.id === activeId);
-    const activeExists = await chatSessionFileExists(activeId);
-    if (!activeListed && activeExists) {
-      const history = await loadSessionHistory(activeId);
-      if (sessionHasUserInput(history)) {
-        // 有输入但未入历史（例如中途刷新）：补回列表
-        const now = Date.now();
-        listed.unshift({
-          id: activeId,
-          title: fallbackTitleFromHistory(history),
-          createdAt: now,
-          updatedAt: now,
-        });
+    let activeId = index.activeId;
+    if (activeId) {
+      const activeListed = listed.some((s) => s.id === activeId);
+      const activeExists = await chatSessionFileExists(activeId);
+      if (!activeListed && activeExists) {
+        const history = await loadSessionHistory(activeId);
+        if (sessionHasUserInput(history)) {
+          // 有输入但未入历史（例如中途刷新）：补回列表
+          const now = Date.now();
+          listed.unshift({
+            id: activeId,
+            title: fallbackTitleFromHistory(history),
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        // 无输入的活跃空会话：保留 activeId 与文件，但不入历史列表
+      } else if (!activeListed && !activeExists) {
+        activeId = listed[0]?.id ?? null;
       }
-      // 无输入的活跃空会话：保留 activeId 与文件，但不入历史列表
-    } else if (!activeListed && !activeExists) {
-      activeId = listed[0]?.id ?? null;
     }
-  }
-  if (!activeId && listed.length > 0) {
-    activeId = listed[0].id;
-  }
+    if (!activeId && listed.length > 0) {
+      activeId = listed[0].id;
+    }
 
-  const repaired: ChatSessionsIndex = {
-    activeId,
-    sessions: sortChatSessions(listed),
-  };
-  if (
-    repaired.activeId !== index.activeId ||
-    repaired.sessions.length !== index.sessions.length ||
-    repaired.sessions.some(
-      (s, i) =>
-        s.id !== index.sessions[i]?.id ||
-        s.title !== index.sessions[i]?.title ||
-        s.updatedAt !== index.sessions[i]?.updatedAt ||
-        s.pinned !== index.sessions[i]?.pinned,
-    )
-  ) {
-    await saveChatSessionsIndex(repaired);
-  }
-  return repaired;
+    const repaired: ChatSessionsIndex = {
+      activeId,
+      sessions: sortChatSessions(listed),
+    };
+    if (
+      repaired.activeId !== index.activeId ||
+      repaired.sessions.length !== index.sessions.length ||
+      repaired.sessions.some(
+        (s, i) =>
+          s.id !== index.sessions[i]?.id ||
+          s.title !== index.sessions[i]?.title ||
+          s.updatedAt !== index.sessions[i]?.updatedAt ||
+          s.pinned !== index.sessions[i]?.pinned,
+      )
+    ) {
+      await saveChatSessionsIndex(repaired);
+    }
+    return repaired;
+  });
 };

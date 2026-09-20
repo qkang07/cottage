@@ -1,9 +1,14 @@
 import type { StoredFileReference } from '../chat/userMessageFormat';
 import type { ChatAttachment } from '../chat/attachments';
-import type { ToolCallInteraction } from '../chat/toolCallInteraction';
+import {
+  isPendingInteraction,
+  type ToolCallInteraction,
+} from '../chat/toolCallInteraction';
 import type { OrchestrationState } from '../orchestrator/types';
 import type { PlanDefinition, PlanRun } from '../plan/types';
 import type { AiChangeBaselineRef } from '../chat/aiChangeBaseline';
+import { MOONSHOT_PLACEHOLDER_REASONING } from '../config/moonshotThinking';
+import { isAskUserTool } from './toolNames';
 import {
   createCottageThinkStreamState,
   feedCottageThinkingChunk,
@@ -205,6 +210,8 @@ export type CottageSection =
       run: PlanRun;
     };
 
+type CottageCallSection = Extract<CottageSection, { type: 'call' }>;
+
 export type CottageMessageRole = 'user' | 'assistant' | 'system';
 
 export interface CottageMessage {
@@ -387,6 +394,119 @@ export const pushContentWithCottageThinking = (
       msg.sections.push({ type: 'content', text: part.text.replace(/^\n+/, '') });
     }
   }
+};
+
+/**
+ * 将持久化 transcript 投影成 UI 消息。
+ *
+ * 历史预览与 Agent 恢复必须共用同一投影，否则 Agent 后台加载完成时消息对象、
+ * 分组或 key 会整体变化，导致列表重建和滚动位置跳动。
+ */
+export const projectStoredHistoryForUi = (
+  storedHistory: readonly StoredMessage[],
+): CottageMessage[] => {
+  const messages: CottageMessage[] = [];
+  const history = normalizeLegacyCumulativeAssistantDeltas(storedHistory);
+  let currentAssistant: CottageMessage | null = null;
+
+  for (const stored of history) {
+    if (stored.role === 'system') continue;
+    if (stored.role === 'user') {
+      currentAssistant = null;
+      const userMessage = createUserMessage({
+        llmContent: stored.content,
+        userText: stored.userText ?? stored.content,
+        fileReferences: stored.fileReferences,
+        activeFilePath: stored.activeFilePath,
+        attachments: stored.attachments,
+      });
+      if (stored.id) userMessage.id = stored.id;
+      messages.push(userMessage);
+      continue;
+    }
+    if (stored.role === 'assistant') {
+      if (!currentAssistant) {
+        currentAssistant = createAssistantMessage();
+        if (stored.id) currentAssistant.id = stored.id;
+        messages.push(currentAssistant);
+      }
+      const hasReasoning =
+        Boolean(stored.reasoningContent?.trim()) &&
+        stored.reasoningContent !== MOONSHOT_PLACEHOLDER_REASONING;
+      if (hasReasoning) {
+        currentAssistant.sections.push({
+          type: 'think',
+          text: stored.reasoningContent!,
+        });
+      }
+      if (stored.content) {
+        pushContentWithCottageThinking(currentAssistant, stored.content, {
+          preferExistingThink: hasReasoning,
+        });
+      }
+      for (const call of stored.toolCalls ?? []) {
+        currentAssistant.sections.push({
+          type: 'call',
+          id: call.id,
+          name: call.name,
+          arguments: JSON.stringify(call.args, null, 2),
+          interaction: call.interaction,
+          running: isPendingInteraction(call.interaction),
+        });
+      }
+      if (stored.error) currentAssistant.error = stored.error;
+      if (stored.completedAt) currentAssistant.completedAt = stored.completedAt;
+      continue;
+    }
+
+    const callSections = messages.flatMap((message) =>
+      message.sections.filter(
+        (section): section is CottageCallSection => section.type === 'call',
+      ),
+    );
+    const call =
+      callSections.find((section) => section.id === stored.toolCallId) ??
+      callSections.find((section) => !section.result);
+    if (!call) continue;
+
+    call.result = stored.content;
+    call.running = false;
+    call.before = stored.writePreview?.before;
+    call.after = stored.writePreview?.after;
+    call.created = stored.writePreview?.created;
+    call.changeBaselines = stored.changeBaselines;
+
+    if (isAskUserTool(call.name)) {
+      const sourceIndex = messages.findIndex((message) =>
+        message.sections.includes(call),
+      );
+      if (sourceIndex >= 0) {
+        const source = messages[sourceIndex]!;
+        const sectionIndex = source.sections.indexOf(call);
+        if (sectionIndex >= 0) source.sections.splice(sectionIndex, 1);
+
+        const askMessage = createAssistantMessage();
+        askMessage.id = `history-ask-${call.id}`;
+        askMessage.sections.push(call);
+        const insertAt = source.sections.length > 0 ? sourceIndex + 1 : sourceIndex;
+        if (source.sections.length === 0 && !source.error) {
+          messages.splice(sourceIndex, 1, askMessage);
+        } else {
+          messages.splice(insertAt, 0, askMessage);
+        }
+        currentAssistant = askMessage;
+      }
+    }
+  }
+
+  for (const message of messages) {
+    message.sections.splice(
+      0,
+      message.sections.length,
+      ...mergeAdjacentThinkSections(message.sections),
+    );
+  }
+  return messages;
 };
 
 export const finalizeAssistantStreaming = (msg: CottageMessage) => {

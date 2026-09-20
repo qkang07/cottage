@@ -10,6 +10,8 @@ import { defineConfig, type Plugin, type UserConfig } from 'vite';
 // web-tree-sitter 胶水代码引用了 Node 内置模块，浏览器端不存在，
 // 统一映射到空 stub 避免 Vite 外化警告与运行时 require 报错。
 const nodeStub = fileURLToPath(new URL('./src/util/nodeStub.ts', import.meta.url));
+const agentRuntimeModule = (path: string) =>
+  fileURLToPath(new URL(`./src/runtime/agentRuntime/${path}`, import.meta.url));
 
 const publicStub = (name: string) =>
   fileURLToPath(new URL(`./src/build/public-stubs/${name}`, import.meta.url));
@@ -151,6 +153,8 @@ export default defineConfig(({ command, mode }): UserConfig => {
   resolve: {
     alias: {
       '@': '/src',
+      '@open-cottage/agent-runtime-core': agentRuntimeModule('core/index.ts'),
+      '@open-cottage/agent-runtime-browser': agentRuntimeModule('browser/index.ts'),
       // web-tree-sitter 胶水代码引用了 Node 内置模块，浏览器端不存在，
       // 将其映射为空模块避免 Vite 外化警告与运行时 require 报错。
       'fs/promises': nodeStub,

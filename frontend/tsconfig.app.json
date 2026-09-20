@@ -16,9 +16,11 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "@open-cottage/agent-runtime-core": ["./src/runtime/agentRuntime/core/index.ts"],
+      "@open-cottage/agent-runtime-browser": ["./src/runtime/agentRuntime/browser/index.ts"]
     }
   },
   "include": ["src/**/*.ts", "src/**/*.vue"],
-  "exclude": ["src/**/*.test.ts"]
+  "exclude": ["src/**/*.test.ts", "src/runtime/agentRuntime/node/**/*.ts"]
 }

@@ -2,7 +2,32 @@ import { workspace, type EntryKind } from '../../workspace/FileSystemWorkspace';
 import { normalizePath } from '../../workspace/pathUtils';
 import { basenameOf, parentDirOf } from '../../workspace/suggestEntryPath';
 import type { ExplorerEntry } from '../../workspace/explorerTypes';
-import type { StagedEntry, StagingStore } from './stagingStore';
+import { stagingContentHash, type StagedEntry, type StagingStore } from './stagingStore';
+
+export class StagingCommitConflictError extends Error {
+  constructor(readonly paths: string[]) {
+    super(`暂存提交冲突：${paths.join('、')}`);
+    this.name = 'StagingCommitConflictError';
+  }
+}
+
+let commitQueue = Promise.resolve();
+async function withWorkspaceCommitLock<T>(task: () => Promise<T>): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.locks) {
+    return navigator.locks.request('open-cottage:workspace-commit:v1', task);
+  }
+  const previous = commitQueue;
+  let release!: () => void;
+  commitQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    return await task();
+  } finally {
+    release();
+  }
+}
 
 export interface StagingWorkspaceBackend {
   exists(path: string): Promise<boolean>;
@@ -220,21 +245,40 @@ export class StagingWorkspace {
 
   /** 用户批准后：逐文件写真实磁盘，完成后清空暂存。返回已落盘条目。 */
   async commit(): Promise<StagedEntry[]> {
-    const entries = this.store.entriesList();
-    const committed: StagedEntry[] = [];
-    for (const entry of entries) {
-      if (entry.deleted) {
-        if (await this.realExists(entry.path)) {
-          await this.backend.deleteFile(entry.path);
+    return withWorkspaceCommitLock(async () => {
+      const entries = this.store.entriesList();
+      const conflicts: string[] = [];
+      // 先验证全部 before 快照，再执行任何写入，避免半批提交。
+      for (const entry of entries) {
+        const exists = await this.realExists(entry.path);
+        if (entry.created) {
+          if (exists) conflicts.push(entry.path);
+          continue;
+        }
+        if (!exists) {
+          conflicts.push(entry.path);
+          continue;
+        }
+        const current = await this.realRead(entry.path);
+        if (
+          stagingContentHash(current) !== entry.beforeHash ||
+          current !== entry.before
+        ) conflicts.push(entry.path);
+      }
+      if (conflicts.length) throw new StagingCommitConflictError(conflicts);
+
+      const committed: StagedEntry[] = [];
+      for (const entry of entries) {
+        if (entry.deleted) {
+          if (!entry.created) await this.backend.deleteFile(entry.path);
+        } else {
+          await this.backend.writeFile(entry.path, entry.after);
         }
         committed.push(entry);
-        continue;
       }
-      await this.backend.writeFile(entry.path, entry.after);
-      committed.push(entry);
-    }
-    this.store.clear();
-    return committed;
+      this.store.clear();
+      return committed;
+    });
   }
 
   /** 用户丢弃：清空暂存，不触磁盘。 */

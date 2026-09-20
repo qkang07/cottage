@@ -32,11 +32,9 @@ import {
   createAssistantMessage,
   createUserMessage,
   finalizeAssistantStreaming,
-  mergeAdjacentThinkSections,
   sealAssistantTextStreaming,
   newMessageId,
-  normalizeLegacyCumulativeAssistantDeltas,
-  pushContentWithCottageThinking,
+  projectStoredHistoryForUi,
   type CottageMessage,
   type CottageSection,
   type StoredMessage,
@@ -131,6 +129,7 @@ import type { PolicyGate } from '../platform/policy';
 import type { UnifiedToolExecutor } from './toolInvocation';
 import type {
   StagingStatePersistence,
+  StagedEntry,
   StagingStore,
   StagingWorkspace,
 } from '../platform/staging';
@@ -152,7 +151,20 @@ import type {
 type CallSection = Extract<CottageSection, { type: 'call' }>;
 
 export type { AgentStatus } from './agentViewState';
-export type CottageAgentEvent = 'assistantComplete' | 'rewind' | 'stalled';
+export type CottageAgentEvent =
+  | 'userMessage'
+  | 'assistantComplete'
+  | 'rewind'
+  | 'stalled'
+  | 'turnFailed'
+  | 'recoveryRequired'
+  | 'stagingCommitStarted'
+  | 'stagingCommitCompleted';
+
+export interface InFlightDraft {
+  content: string;
+  reasoning?: string;
+}
 
 export interface CreateCottageAgentOptions {
   systemPrompt: string;
@@ -201,9 +213,13 @@ export interface CreateCottageAgentOptions {
   /** 测试/评测可关闭 models.dev 目录预热；生产默认开启。 */
   prewarmModelCatalog?: boolean;
   /** 回合进行中视图更新回调（供节流中途落盘） */
-  onInFlightUpdate?: () => void;
+  onInFlightUpdate?: (draft: InFlightDraft) => void;
   /** 审批状态变化回调（后台会话也需要同步到历史列表） */
   onStatusUpdate?: (status: AgentStatus) => void;
+  /** 原子暂存提交前的持久化边界；完成后才允许触碰真实工作区。 */
+  onStagingCommitStarted?: () => void | Promise<void>;
+  /** 原子暂存提交完成后的持久化边界。 */
+  onStagingCommitCompleted?: () => void | Promise<void>;
 }
 
 export class CottageAgent {
@@ -256,8 +272,10 @@ export class CottageAgent {
   private readonly doomLoopDetector: DoomLoopDetector = createDoomLoopDetector();
   /** 本回合已命中 doom loop 的次数（前几次软提醒，之后用户闸门） */
   private doomLoopHitCount = 0;
-  private readonly onInFlightUpdate: (() => void) | undefined;
+  private readonly onInFlightUpdate: ((draft: InFlightDraft) => void) | undefined;
   private readonly onStatusUpdate: ((status: AgentStatus) => void) | undefined;
+  private readonly onStagingCommitStarted: (() => void | Promise<void>) | undefined;
+  private readonly onStagingCommitCompleted: (() => void | Promise<void>) | undefined;
   /** 当前 tool round 已建过 pre_risky 检查点则跳过（并行多工具只建一次） */
   private preRiskyCheckpointRound: number | null = null;
 
@@ -299,6 +317,8 @@ export class CottageAgent {
     this.toolStreamContext = options.toolStreamContext;
     this.onInFlightUpdate = options.onInFlightUpdate;
     this.onStatusUpdate = options.onStatusUpdate;
+    this.onStagingCommitStarted = options.onStagingCommitStarted;
+    this.onStagingCommitCompleted = options.onStagingCommitCompleted;
 
     // 暂存变更同步写入 sessions/{id}/staging.json，刷新后可恢复批准面板
     this.stagingStore?.setOnChange(() => {
@@ -462,6 +482,10 @@ export class CottageAgent {
     return this.agentViewState.contextTokensPercent;
   }
 
+  getInFlightDraftCheckpoint(): InFlightDraft {
+    return this.getInFlightDraft();
+  }
+
   watch(event: CottageAgentEvent, listener: () => void): void {
     if (!this.listeners.has(event)) {
       this.listeners.set(event, new Set());
@@ -486,7 +510,28 @@ export class CottageAgent {
   /** 通知 UI section 内部字段已变化（streaming text、tool result 等），shallowReactive 不追踪这些 */
   private bumpSectionVersion(): void {
     this.agentViewState.sectionVersion += 1;
-    if (this.turnInFlight) this.onInFlightUpdate?.();
+    if (this.turnInFlight) this.onInFlightUpdate?.(this.getInFlightDraft());
+  }
+
+  private getInFlightDraft(): InFlightDraft {
+    const message = [...this.agentViewState.messages]
+      .reverse()
+      .find((candidate) => candidate.role === 'assistant');
+    if (!message) return { content: '' };
+    const content = message.sections
+      .filter((section): section is Extract<CottageSection, { type: 'content' }> =>
+        section.type === 'content')
+      .map((section) => section.text)
+      .join('\n\n');
+    const reasoning = message.sections
+      .filter((section): section is Extract<CottageSection, { type: 'think' }> =>
+        section.type === 'think')
+      .map((section) => section.text)
+      .join('\n\n');
+    return {
+      content,
+      reasoning: reasoning || undefined,
+    };
   }
 
   private emitEvent(event: CottageEvent): void {
@@ -1015,7 +1060,29 @@ export class CottageAgent {
       return;
     }
     if (decision === 'approved') {
-      const committed = await this.stagingWorkspace.commit();
+      let committed: StagedEntry[];
+      this.emit('stagingCommitStarted');
+      await this.onStagingCommitStarted?.();
+      try {
+        committed = await this.stagingWorkspace.commit();
+      } catch (error) {
+        this.emit('stagingCommitCompleted');
+        try {
+          await this.onStagingCommitCompleted?.();
+        } catch {
+          this.emit('recoveryRequired');
+        }
+        await this.persistStagingState();
+        this.emit('recoveryRequired');
+        throw error;
+      }
+      this.emit('stagingCommitCompleted');
+      try {
+        await this.onStagingCommitCompleted?.();
+      } catch (error) {
+        this.emit('recoveryRequired');
+        throw error;
+      }
       await this.persistStagingState();
       for (const entry of committed) {
         await recordAiChangeFromBytes(
@@ -1307,121 +1374,11 @@ export class CottageAgent {
   }
 
   private rebuildUiMessages(): void {
-    this.messages.length = 0;
-    // 恢复时把「同一回合内（两个 user 消息之间）的多轮 assistant/tool」合并进同一条
-    // UI assistant 消息，与实时流式时的结构保持一致：否则多轮工具调用会被拆到不同消息里，
-    // 分组（探索/编辑折叠组）只能在单轮内生效，导致重开会话时操作被平铺展开。
-    //
-    // 落盘已是每轮增量；旧会话若仍是累计快照，先规范成增量再直接 append。
-    const history = normalizeLegacyCumulativeAssistantDeltas(this.storedHistory);
-    let currentAssistant: ReturnType<typeof createAssistantMessage> | null = null;
-    for (const stored of history) {
-      if (stored.role === 'system') continue;
-      if (stored.role === 'user') {
-        currentAssistant = null;
-        this.messages.push(
-          (() => {
-            const userMsg = createUserMessage({
-              llmContent: stored.content,
-              userText: stored.userText ?? '',
-              fileReferences: stored.fileReferences,
-              activeFilePath: stored.activeFilePath,
-              attachments: stored.attachments,
-            });
-            if (stored.id) userMsg.id = stored.id;
-            return userMsg;
-          })(),
-        );
-        continue;
-      }
-      if (stored.role === 'assistant') {
-        if (!currentAssistant) {
-          currentAssistant = createAssistantMessage();
-          this.messages.push(currentAssistant);
-        }
-        const msg = currentAssistant;
-        const hasReasoning =
-          Boolean(stored.reasoningContent) &&
-          Boolean(stored.reasoningContent?.trim()) &&
-          stored.reasoningContent !== MOONSHOT_PLACEHOLDER_REASONING;
-        if (hasReasoning) {
-          msg.sections.push({ type: 'think', text: stored.reasoningContent! });
-        }
-        if (stored.content) {
-          pushContentWithCottageThinking(msg, stored.content, {
-            preferExistingThink: hasReasoning,
-          });
-        }
-        for (const call of stored.toolCalls ?? []) {
-          msg.sections.push({
-            type: 'call',
-            id: call.id,
-            name: call.name,
-            arguments: JSON.stringify(call.args, null, 2),
-            result: undefined,
-            interaction: call.interaction,
-            running: isPendingInteraction(call.interaction),
-          });
-        }
-        if (stored.error) {
-          msg.error = stored.error;
-        }
-        if (stored.completedAt) {
-          msg.completedAt = stored.completedAt;
-        }
-        continue;
-      }
-      if (stored.role === 'tool') {
-        const callSections = this.messages.flatMap((message) =>
-          message.sections.filter((s): s is CallSection => s.type === 'call'),
-        );
-        // 先按 tool_call_id 精确匹配，匹配不到再回退到首个未填结果的调用，
-        // 避免合并后多个调用共存时把结果挂到错误的 section 上。
-        const callSection =
-          callSections.find((s) => s.id === stored.toolCallId) ??
-          callSections.find((s) => !s.result);
-        if (callSection) {
-          callSection.result = stored.content;
-          callSection.running = false;
-          if (stored.writePreview) {
-            callSection.before = stored.writePreview.before;
-            callSection.after = stored.writePreview.after;
-            callSection.created = stored.writePreview.created;
-          }
-          callSection.changeBaselines = stored.changeBaselines;
-
-          // 已完成的问询独立成消息节点。这样恢复会话或后续继续执行时，
-          // 选中的询问不会被合并到先前的长回复中而丢失渲染位置。
-          if (isAskUserTool(callSection.name)) {
-            const sourceIndex = this.messages.findIndex((message) =>
-              message.sections.includes(callSection),
-            );
-            if (sourceIndex >= 0) {
-              const source = this.messages[sourceIndex]!;
-              const sectionIndex = source.sections.indexOf(callSection);
-              if (sectionIndex >= 0) source.sections.splice(sectionIndex, 1);
-
-              const askMessage = createAssistantMessage();
-              askMessage.sections.push(callSection);
-              const insertAt = source.sections.length > 0 ? sourceIndex + 1 : sourceIndex;
-              if (source.sections.length === 0 && !source.error) {
-                this.messages.splice(sourceIndex, 1, askMessage);
-              } else {
-                this.messages.splice(insertAt, 0, askMessage);
-              }
-              currentAssistant = askMessage;
-            }
-          }
-        }
-      }
-    }
-    for (const message of this.messages) {
-      message.sections.splice(
-        0,
-        message.sections.length,
-        ...mergeAdjacentThinkSections(message.sections),
-      );
-    }
+    this.messages.splice(
+      0,
+      this.messages.length,
+      ...projectStoredHistoryForUi(this.storedHistory),
+    );
   }
 
   abort(): void {
@@ -1574,6 +1531,7 @@ export class CottageAgent {
       activeFilePath: payload.activeFilePath,
       attachments: storedAttachments?.length ? storedAttachments : undefined,
     });
+    this.emit('userMessage');
     this.bumpSectionVersion();
 
     await this.runAssistantTurn();
@@ -2271,6 +2229,7 @@ export class CottageAgent {
       } else {
         const info = classifyLlmError(error);
         this.recordTurnError(assistantMsg, friendlyErrorMessage(info));
+        this.emit('turnFailed');
         this.emit('assistantComplete');
       }
       this.traceRecorder?.append({

@@ -2679,7 +2679,8 @@ html.dark .cottage-md-preview .md-editor-preview {
 .chat-messages {
   display: flex;
   flex-direction: column;
-  gap: var(--cottage-space-lg);
+  /* 让上一条助手消息的时间/操作栏与下一轮输入形成明确分组。 */
+  gap: var(--cottage-space-xl);
   padding: var(--cottage-space-xs) var(--cottage-space-sm);
   /* 始终预留滚动条宽度，避免滚动时右侧边距突增，左右对称 */
   scrollbar-gutter: stable;

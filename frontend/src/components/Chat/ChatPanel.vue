@@ -41,12 +41,9 @@ import type { OptionalToolGroupId } from '../../agent/toolCatalog';
 import type { SearchSource } from '../../config/constants';
 import type { CottageAgent } from '../../agent/CottageAgent';
 import {
-  createAssistantMessage,
-  createUserMessage,
+  projectStoredHistoryForUi,
   type CottageMessage,
-  type StoredMessage,
 } from '../../agent/messages';
-import { isPendingInteraction } from '../../chat/toolCallInteraction';
 import type { ComposedUserMessage } from '../../chat/userMessageFormat';
 import type { ChatAttachment } from '../../chat/attachments';
 import { formatSessionTime, loadSessionSnapshot } from '../../config/chatSessions';
@@ -82,7 +79,6 @@ import ChatMessageList from './ChatMessageList.vue';
 import StagedReviewBanner from './StagedReviewBanner.vue';
 import PlanCenter from '../Plan/PlanCenter.vue';
 import { getPendingAsk, resolvePendingAsk } from '../../agent/askUserTool';
-import { isAskUserTool } from '../../agent/toolNames';
 import AgentStatusBar from './AgentStatusBar.vue';
 
 type ActiveModelStatus =
@@ -123,6 +119,7 @@ const {
   availableSearchSources,
   lastMountError,
   chatMounting,
+  preloadingChatSessionId,
   sessionRuntimeStatus,
 } = storeToRefs(agentStore);
 const { runningTaskId } = storeToRefs(taskStore);
@@ -176,90 +173,6 @@ const activeModelStatus = computed<ActiveModelStatus>(() => {
 const historyOpen = ref(false);
 const plansOpen = ref(false);
 const historyQuery = ref('');
-function projectHistoryForReadonlyView(history: readonly StoredMessage[]): CottageMessage[] {
-  const messages: CottageMessage[] = [];
-  let currentAssistant: CottageMessage | null = null;
-
-  for (const stored of history) {
-    if (stored.role === 'system') continue;
-    if (stored.role === 'user') {
-      currentAssistant = null;
-      const userMessage = createUserMessage({
-        llmContent: stored.content,
-        userText: stored.userText ?? stored.content,
-        fileReferences: stored.fileReferences,
-        activeFilePath: stored.activeFilePath,
-        attachments: stored.attachments,
-      });
-      if (stored.id) userMessage.id = stored.id;
-      messages.push(userMessage);
-      continue;
-    }
-    if (stored.role === 'assistant') {
-      if (!currentAssistant) {
-        currentAssistant = createAssistantMessage();
-        if (stored.id) currentAssistant.id = stored.id;
-        messages.push(currentAssistant);
-      }
-      if (stored.reasoningContent?.trim()) {
-        currentAssistant.sections.push({ type: 'think', text: stored.reasoningContent });
-      }
-      if (stored.content) currentAssistant.sections.push({ type: 'content', text: stored.content });
-      for (const call of stored.toolCalls ?? []) {
-        currentAssistant.sections.push({
-          type: 'call',
-          id: call.id,
-          name: call.name,
-          arguments: JSON.stringify(call.args, null, 2),
-          interaction: call.interaction,
-          running: isPendingInteraction(call.interaction),
-        });
-      }
-      if (stored.error) currentAssistant.error = stored.error;
-      if (stored.completedAt) currentAssistant.completedAt = stored.completedAt;
-      continue;
-    }
-    const call = messages
-      .flatMap((message) => message.sections)
-      .find(
-        (section) => section.type === 'call' && section.id === stored.toolCallId,
-      ) ?? currentAssistant?.sections.find(
-        (section) => section.type === 'call' && !section.result,
-      );
-    if (call?.type === 'call') {
-      call.result = stored.content;
-      call.running = false;
-      call.before = stored.writePreview?.before;
-      call.after = stored.writePreview?.after;
-      call.created = stored.writePreview?.created;
-      call.changeBaselines = stored.changeBaselines;
-
-      // 与运行时投影保持一致：已回答的 askUser 独立成可见卡片，
-      // 不依赖后续用户/助手消息的分组边界。
-      if (isAskUserTool(call.name)) {
-        const sourceIndex = messages.findIndex((message) =>
-          message.sections.includes(call),
-        );
-        if (sourceIndex >= 0) {
-          const source = messages[sourceIndex]!;
-          const sectionIndex = source.sections.indexOf(call);
-          if (sectionIndex >= 0) source.sections.splice(sectionIndex, 1);
-
-          const askMessage = createAssistantMessage();
-          askMessage.sections.push(call);
-          const insertAt = source.sections.length > 0 ? sourceIndex + 1 : sourceIndex;
-          if (source.sections.length === 0 && !source.error) {
-            messages.splice(sourceIndex, 1, askMessage);
-          } else {
-            messages.splice(insertAt, 0, askMessage);
-          }
-          currentAssistant = askMessage;
-        }
-      }
-    }
-  }
-  return messages;
-}
 const historyPreview = ref<{ sessionId: string; messages: CottageMessage[] } | null>(null);
 const historyMessages = computed(() =>
   !chat.value && historyPreview.value?.sessionId === activeChatId.value
@@ -276,7 +189,7 @@ watch(
         if (activeChatId.value === sessionId) {
           historyPreview.value = {
             sessionId,
-            messages: projectHistoryForReadonlyView(snapshot.history),
+            messages: projectStoredHistoryForUi(snapshot.history),
           };
         }
       })
@@ -338,14 +251,70 @@ function handleRemoveAttachment(id: string) {
 const activeSession = computed(() =>
   chatSessions.value.find((s) => s.id === activeChatId.value),
 );
+const activeRuntimeStatus = computed(() =>
+  activeChatId.value ? sessionRuntimeStatus.value[activeChatId.value] : undefined,
+);
+const runtimeActionAnswer = ref('');
+const genericPendingAction = computed(() => {
+  const action = activeRuntimeStatus.value?.pendingAction;
+  if (!action || action.kind === 'recovery_decision') return undefined;
+  const payload = action.payload;
+  if (
+    payload &&
+    typeof payload === 'object' &&
+    !Array.isArray(payload) &&
+    (payload.source === 'legacy_browser_adapter' || payload.migrated === true)
+  ) return undefined;
+  return action;
+});
+async function handleRuntimeAction(resolution: Record<string, string>) {
+  try {
+    await agentStore.resolveCurrentRuntimeAction(resolution);
+    runtimeActionAnswer.value = '';
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : String(error));
+  }
+}
+async function handleRuntimeRecovery(decision: 'resume' | 'cancel') {
+  try {
+    await agentStore.resolveRunRecovery(decision);
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : String(error));
+  }
+}
+async function handleRuntimeThaw() {
+  try {
+    await agentStore.thawCurrentRun();
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : String(error));
+  }
+}
 type SessionStatusKind = 'running' | 'approval' | 'interrupted' | null;
 function sessionStatusKind(sessionId: string): SessionStatusKind {
   const status = sessionRuntimeStatus.value[sessionId];
   if (!status) return null;
-  if (status.approval) return 'approval';
-  if (status.busy) return 'running';
-  if (status.inFlight) return 'interrupted';
+  if (status.state === 'waiting_user') return 'approval';
+  if (['queued', 'running', 'freeze_requested'].includes(status.state)) return 'running';
+  if (['frozen', 'recovery_required', 'failed', 'cancelled'].includes(status.state)) {
+    return 'interrupted';
+  }
   return null;
+}
+function sessionStatusLabel(sessionId: string): string {
+  const status = sessionRuntimeStatus.value[sessionId];
+  if (!status) return '';
+  if (status.state === 'waiting_user') {
+    return status.pendingActionKind === 'ask_user'
+      ? t('chat.sessionWaitingAnswer')
+      : t('chat.sessionApproval');
+  }
+  if (status.state === 'freeze_requested') return t('chat.sessionFreezing');
+  if (status.state === 'frozen') return t('chat.sessionFrozen');
+  if (status.state === 'recovery_required') return t('chat.sessionRecoveryRequired');
+  if (status.recovering) return t('chat.sessionRecovering');
+  if (status.state === 'failed') return t('chat.sessionFailed');
+  if (status.state === 'cancelled') return t('chat.sessionInterrupted');
+  return t('chat.sessionRunning');
 }
 const backgroundBusyCount = computed(() =>
   Object.entries(sessionRuntimeStatus.value).filter(
@@ -372,7 +341,10 @@ const chatNotReady = computed(
     Boolean(snapshot.value) &&
     activeModelStatus.value.kind === 'ok' &&
     !chat.value &&
-    !chatMounting.value,
+    !chatMounting.value &&
+    // 后台预加载是正常待机态，不依赖历史快照是否已经读取完成。
+    // 发送时若仍未完成，ensureChatMounted 才会将其提升为可见 loading。
+    preloadingChatSessionId.value !== activeChatId.value,
 );
 /** 无消息或设置/未就绪提示时：将提示与输入框作为一组垂直居中 */
 const chatComposerCentered = computed(() => {
@@ -448,7 +420,11 @@ const inputDisabled = computed(
     taskRunning.value ||
     !snapshot.value ||
     chatLoading.value ||
-    chatNotReady.value,
+    chatNotReady.value ||
+    ['freeze_requested', 'frozen', 'recovery_required'].includes(
+      activeRuntimeStatus.value?.state ?? '',
+    ) ||
+    Boolean(genericPendingAction.value),
 );
 async function waitForChatIdle(instance: CottageAgent, timeoutMs = 4000): Promise<boolean> {
   if (!instance.busy) return true;
@@ -712,6 +688,96 @@ function handleSetSearchSource(source: SearchSource | null) {
       class="panel-body chat-messages"
     >
       <StagedReviewBanner v-if="snapshot" />
+      <div
+        v-if="genericPendingAction"
+        class="pending-gate-banner"
+        :data-kind="genericPendingAction.kind === 'ask_user' ? 'ask' : 'approval'"
+      >
+        <div class="pending-gate-banner-inner">
+          <div class="pending-gate-banner-head">
+            <NText strong class="pending-gate-banner-title">
+              {{ genericPendingAction.title }}
+            </NText>
+          </div>
+          <NText v-if="genericPendingAction.message" class="pending-gate-banner-message" depth="2">
+            {{ genericPendingAction.message }}
+          </NText>
+          <ElInput
+            v-if="genericPendingAction.kind === 'ask_user'"
+            v-model="runtimeActionAnswer"
+            :placeholder="t('chat.answerPlaceholder')"
+            @keyup.enter="runtimeActionAnswer.trim() && handleRuntimeAction({ answer: runtimeActionAnswer.trim() })"
+          />
+          <div class="pending-gate-banner-actions">
+            <ElButton
+              v-if="genericPendingAction.kind === 'ask_user'"
+              type="primary"
+              size="small"
+              :disabled="!runtimeActionAnswer.trim()"
+              @click="handleRuntimeAction({ answer: runtimeActionAnswer.trim() })"
+            >
+              {{ t('chat.sendAnswer') }}
+            </ElButton>
+            <template v-else>
+              <ElButton
+                type="primary"
+                size="small"
+                @click="handleRuntimeAction({ decision: 'approved' })"
+              >
+                {{ t('chat.runtimeApprove') }}
+              </ElButton>
+              <ElButton size="small" @click="handleRuntimeAction({ decision: 'rejected' })">
+                {{ t('chat.runtimeReject') }}
+              </ElButton>
+            </template>
+          </div>
+        </div>
+      </div>
+      <div
+        v-else-if="activeRuntimeStatus?.state === 'recovery_required'"
+        class="pending-gate-banner"
+        data-kind="approval"
+      >
+        <div class="pending-gate-banner-inner">
+          <div class="pending-gate-banner-head">
+            <NText strong class="pending-gate-banner-title">
+              {{ t('chat.runtimeRecoveryTitle') }}
+            </NText>
+          </div>
+          <NText class="pending-gate-banner-message" depth="2">
+            {{ t('chat.runtimeRecoveryMessage') }}
+          </NText>
+          <div class="pending-gate-banner-actions">
+            <ElButton type="primary" size="small" @click="handleRuntimeRecovery('resume')">
+              {{ t('chat.runtimeResume') }}
+            </ElButton>
+            <ElButton size="small" @click="handleRuntimeRecovery('cancel')">
+              {{ t('chat.runtimeCancel') }}
+            </ElButton>
+          </div>
+        </div>
+      </div>
+      <div
+        v-else-if="activeRuntimeStatus?.state === 'frozen'"
+        class="pending-gate-banner"
+        data-kind="ask"
+      >
+        <div class="pending-gate-banner-inner">
+          <div class="pending-gate-banner-head">
+            <NText strong class="pending-gate-banner-title">
+              {{ t('chat.runtimeFrozenTitle') }}
+            </NText>
+          </div>
+          <NText class="pending-gate-banner-message" depth="2">
+            {{ t('chat.runtimeFrozenMessage') }}
+          </NText>
+          <div class="pending-gate-banner-actions">
+            <ElButton type="primary" size="small" @click="handleRuntimeThaw">
+              {{ t('chat.runtimeThaw') }}
+            </ElButton>
+          </div>
+        </div>
+      </div>
       <NText v-if="!snapshot" depth="3">
         {{ t('chat.needWorkspaceHint') }}
       </NText>
@@ -923,20 +989,20 @@ function handleSetSearchSource(source: SearchSource | null) {
               v-if="sessionStatusKind(item.id) === 'approval'"
               class="chat-session-badge chat-session-badge-approval"
             >
-              {{ t('chat.sessionApproval') }}
+              {{ sessionStatusLabel(item.id) }}
             </span>
             <span
               v-else-if="sessionStatusKind(item.id) === 'running'"
               class="chat-session-badge chat-session-badge-running"
             >
               <NSpin size="small" />
-              {{ t('chat.sessionRunning') }}
+              {{ sessionStatusLabel(item.id) }}
             </span>
             <span
               v-else-if="sessionStatusKind(item.id) === 'interrupted'"
               class="chat-session-badge chat-session-badge-interrupted"
             >
-              {{ t('chat.sessionInterrupted') }}
+              {{ sessionStatusLabel(item.id) }}
             </span>
             <span class="chat-session-item-time">
               {{ formatSessionTime(item.updatedAt) }}

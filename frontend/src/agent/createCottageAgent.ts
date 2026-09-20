@@ -26,7 +26,11 @@ import {
 } from './constants';
 import type { Capability } from '../platform/capabilities';
 import { capabilitiesForEnabledTools } from './toolCatalog';
-import { CottageAgent, type AgentStatus } from './CottageAgent';
+import {
+  CottageAgent,
+  type AgentStatus,
+  type InFlightDraft,
+} from './CottageAgent';
 import { isApiKeyRequiredForConfig } from '../config/llmKeyStatus';
 import { shouldApplyMoonshotThinking } from '../config/moonshotThinking';
 import { createChatModel, LlmConfigError } from './createModel';
@@ -78,6 +82,7 @@ import type { StoredMessage } from './messages';
 import type { TaskToolSignals, DispatchSubtaskFn } from './taskToolSignals';
 import type { WorkspaceSkillIndexEntry } from './workspaceSkills';
 import { toolRisk } from './toolDescriptions';
+import type { HostCapabilitySnapshot } from '@open-cottage/agent-runtime-core';
 
 /** 对外可选模式；任务模式仍由内部入口使用。 */
 export type AgentMode = 'chat' | 'plan';
@@ -91,6 +96,7 @@ export interface ChatPlanModeBundleContext {
   projectInstructionsBlock?: string;
   packPromptOverlays?: readonly string[];
   resolvedCapabilities?: readonly Capability[];
+  hostCapabilities?: HostCapabilitySnapshot;
   cottageServiceClient?: CottageServiceClient;
   cottageServiceServerCapabilities?: string[];
   onSuggestPlan?: (goal: string, reason?: string) => boolean | void | Promise<boolean | void>;
@@ -147,6 +153,7 @@ export function buildChatPlanModeBundle(
           projectInstructionsBlock,
           deferredToolsBlock,
           getVerificationRegistry().capabilities(),
+          ctx.hostCapabilities,
         )
       : buildCottageSystemPrompt(
           enabledTools,
@@ -155,6 +162,7 @@ export function buildChatPlanModeBundle(
           packPromptOverlays,
           projectInstructionsBlock,
           deferredToolsBlock,
+          ctx.hostCapabilities,
         );
 
   let modeTools: CottageTool[] = [];
@@ -201,6 +209,8 @@ export interface CreateCottageAgentOptions {
   projectInstructionsBlock?: string;
   packPromptOverlays?: readonly string[];
   resolvedCapabilities?: Capability[];
+  /** 由宿主适配器提供；不再由系统提示硬编码为浏览器。 */
+  hostCapabilities?: HostCapabilitySnapshot;
   /** 额外注入的工具（例如编排器专用工具） */
   extraTools?: CottageTool[];
   /** 已连接的 Cottage Service 客户端 */
@@ -222,9 +232,13 @@ export interface CreateCottageAgentOptions {
   /** 主任务 Agent：派发子任务 */
   onDispatchSubtask?: DispatchSubtaskFn;
   /** 回合进行中视图更新回调（供 store 节流中途落盘） */
-  onInFlightUpdate?: () => void;
+  onInFlightUpdate?: (draft: InFlightDraft) => void;
   /** 审批状态变化回调（后台会话也需要同步到历史列表） */
   onStatusUpdate?: (status: AgentStatus) => void;
+  /** 暂存提交开始前必须完成的宿主持久化边界。 */
+  onStagingCommitStarted?: () => void | Promise<void>;
+  /** 暂存提交结束后必须完成的宿主持久化边界。 */
+  onStagingCommitCompleted?: () => void | Promise<void>;
   /** 当前会话生效的搜索来源；null 表示关闭联网搜索。 */
   searchSource?: SearchSource | null;
   /** 第二层选中的第三方搜索 provider */
@@ -318,6 +332,7 @@ export const createCottageAgent = (options: CreateCottageAgentOptions = {}) => {
           onSuggestPlan: options.onSuggestPlan,
           planCallbacks: options.planCallbacks,
           sessionId: options.sessionId,
+          hostCapabilities: options.hostCapabilities,
         })
       : null;
 
@@ -330,6 +345,7 @@ export const createCottageAgent = (options: CreateCottageAgentOptions = {}) => {
           packPromptOverlays,
           projectInstructionsBlock,
           deferredToolsBlock,
+          options.hostCapabilities,
         )
       : chatPlanBundle!.systemPrompt;
 
@@ -669,6 +685,8 @@ export const createCottageAgent = (options: CreateCottageAgentOptions = {}) => {
     sessionId: options.sessionId,
     onInFlightUpdate: options.onInFlightUpdate,
     onStatusUpdate: options.onStatusUpdate,
+    onStagingCommitStarted: options.onStagingCommitStarted,
+    onStagingCommitCompleted: options.onStagingCommitCompleted,
   });
   agentRef = agent;
   return agent;

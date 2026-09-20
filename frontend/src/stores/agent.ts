@@ -24,6 +24,8 @@ import {
 import { buildSessionRuntimeMeta } from '../config/sessionRuntime';
 import { loadCottageConfigFromWorkspace, saveCottageConfigToWorkspace } from '../config/cottageStorage';
 import type { OptionalToolGroupId } from '../agent/toolCatalog';
+import { toolRisk } from '../agent/toolDescriptions';
+import { isAskUserTool } from '../agent/toolNames';
 import {
   optionalToolGroupsFromNames,
   optionalToolNamesForGroups,
@@ -116,10 +118,47 @@ import {
   cancelAllCallInteractionsForSession,
 } from '../chat/callInteractionGate';
 import { pendingInteractionCallIds } from '../agent/historyAdapter';
+import type {
+  JsonValue,
+  PendingAction,
+  PendingActionKind,
+  RunSnapshot,
+  RunStatus,
+} from '@open-cottage/agent-runtime-core';
+import {
+  beginLegacyRun,
+  auditExpiredRuntimeRuns,
+  cancelLegacyRun,
+  checkpointLegacyDraft,
+  completeLegacyEffect,
+  completeLegacyRun,
+  ensureLegacyCompletedSession,
+  failLegacyRun,
+  finalizeLegacyCompletedSession,
+  freezeLegacyRun,
+  getRuntimeHostCapabilities,
+  getRuntimeSnapshot,
+  listRuntimeSummaries,
+  migrateLegacyRun,
+  prepareLegacyResume,
+  requireLegacyRecovery,
+  resolveRuntimePendingAction,
+  resolveLegacyRecovery,
+  setLegacyPendingAction,
+  startLegacyEffect,
+  subscribeRuntimeSnapshots,
+  thawLegacyRun,
+} from '../runtime/browserRuntime';
+import {
+  browserAgentHostRegistry,
+  type BrowserHostedAgent,
+} from '../runtime/browserAgentHost';
 
 /** 挂载聊天实例的选项 */
 interface MountChatOptions {
   taskId?: string;
+  /** 后台预加载：不占用输入框的可见 loading 状态。 */
+  background?: boolean;
 }
 
 /** 卸载聊天实例的选项 */
@@ -129,8 +168,18 @@ interface TeardownChatOptions {
   force?: boolean;
 }
 
+/** 普通历史可延迟挂载；需要立即进入可操作状态的入口可显式要求挂载。 */
+interface SwitchChatOptions {
+  eager?: boolean;
+}
+
 /** 每会话运行时状态（供 UI 角标/提示） */
 export interface SessionRuntimeStatus {
+  state: RunStatus;
+  runId?: string;
+  pendingActionKind?: PendingActionKind;
+  pendingAction?: PendingAction;
+  recovering: boolean;
   busy: boolean;
   inFlight: boolean;
   approval: boolean;
@@ -216,10 +265,15 @@ export const useAgentStore = defineStore('agent', () => {
   const chatRef = shallowRef<CottageAgent | null>(null);
   const lastMountErrorRef = ref<string | null>(null);
   const chatMountingRef = ref(false);
+  const preloadingChatSessionIdRef = shallowRef<string | null>(null);
   const activeChatIdRef = shallowRef<string | null>(null);
   const activeTaskIdRef = shallowRef<string | null>(null);
   const taskSignalsMapRef = shallowRef(new Map<string, TaskSignalState>());
   const chatMountGenRef = shallowRef(0);
+  let pendingBackgroundMount: {
+    sessionId: string;
+    promise: Promise<void>;
+  } | null = null;
   let workspaceInitGen = 0;
   const orchestratorRef = shallowRef<Orchestrator | null>(null);
   const activeOrchestrationIdRef = shallowRef<string | null>(null);
@@ -229,6 +283,7 @@ export const useAgentStore = defineStore('agent', () => {
   const activePlanIdRef = shallowRef<string | null>(null);
   const activePlanDefinitionRef = shallowRef<PlanDefinition | null>(null);
   const activePlanRunRef = shallowRef<PlanRun | null>(null);
+  const planContexts = new Map<string, { definition: PlanDefinition; run: PlanRun }>();
   /** 模型只能建议；用户确认后才真正切换并起草。 */
   const pendingPlanSuggestionRef = shallowRef<{
     goal: string;
@@ -290,13 +345,7 @@ export const useAgentStore = defineStore('agent', () => {
   });
 
   // ── 多实例注册表：后台会话保持运行、可复用、独立落盘 ──
-  interface AgentEntry {
-    sessionId: string;
-    agent: CottageAgent;
-    persistTimer: ReturnType<typeof setTimeout> | null;
-    onPersist: () => void;
-  }
-  const agents = new Map<string, AgentEntry>();
+  const agents = browserAgentHostRegistry;
 
   /** 每会话运行时状态（响应式，供历史列表角标/提示读取） */
   const sessionRuntimeStatus = ref<Record<string, SessionRuntimeStatus>>({});
@@ -304,9 +353,11 @@ export const useAgentStore = defineStore('agent', () => {
   /** 写入会话运行时状态（合并式） */
   function setSessionRuntime(
     sessionId: string,
-    patch: Partial<Pick<SessionRuntimeStatus, 'busy' | 'inFlight' | 'approval'>>,
+    patch: Partial<Omit<SessionRuntimeStatus, 'updatedAt'>>,
   ) {
     const prev = sessionRuntimeStatus.value[sessionId] ?? {
+      state: 'completed',
+      recovering: false,
       busy: false,
       inFlight: false,
       approval: false,
@@ -326,24 +377,43 @@ export const useAgentStore = defineStore('agent', () => {
     sessionRuntimeStatus.value = next;
   }
 
+  subscribeRuntimeSnapshots((snapshot) => {
+    const pendingAction = snapshot.pendingActionId
+      ? snapshot.actions[snapshot.pendingActionId]
+      : undefined;
+    setSessionRuntime(snapshot.sessionId, {
+      state: snapshot.status,
+      runId: snapshot.runId,
+      pendingActionKind: pendingAction?.kind,
+      pendingAction,
+      recovering: snapshot.status === 'running' && Boolean(snapshot.replayEffect),
+      busy: ['queued', 'running', 'freeze_requested'].includes(snapshot.status),
+      inFlight: !['completed', 'failed', 'cancelled'].includes(snapshot.status),
+      approval: Boolean(pendingAction),
+    });
+  });
+
   /** 已启动过 AI 标题精简的会话，避免重复请求 */
   const titleRefineStarted = new Set<string>();
 
   /**
    * 先用用户首条输入写入标题并入列，长输入再后台用 AI 精简覆盖。
-   * 已有非「新对话」标题时仅更新索引时间戳。
+   * 已有标题时只在真正新增用户消息时更新活动时间。
    */
   async function ensureSessionTitle(
     sessionId: string,
     history: readonly StoredMessage[],
+    options?: { updateActivity?: boolean },
   ) {
     const current = chatSessions.value.find((s) => s.id === sessionId);
     if (!current || current.title === '新对话') {
       const provisional = deriveTitleFromHistory(history);
-      await ensureChatSessionListed(sessionId, { title: provisional });
+      await ensureChatSessionListed(sessionId, { title: provisional }, options);
       scheduleTitleRefine(sessionId, history);
     } else {
-      await ensureChatSessionListed(sessionId);
+      if (options?.updateActivity) {
+        await ensureChatSessionListed(sessionId, undefined, options);
+      }
       // 首条入列可能已用用户原文；若尚未精简且偏长，补一次后台 AI
       if (shouldRefineChatTitle(history)) {
         scheduleTitleRefine(sessionId, history);
@@ -421,35 +491,148 @@ export const useAgentStore = defineStore('agent', () => {
     await syncSessionsFromDisk();
   }
 
+  const reportRuntimeBridgeError = (error: unknown) => {
+    console.warn('[AgentRuntime] 浏览器兼容桥同步失败:', error);
+  };
+
+  /** 宿主能力快照只补充提示词；适配器故障不能阻断聊天挂载。 */
+  async function resolveRuntimeHostCapabilities() {
+    try {
+      return await getRuntimeHostCapabilities();
+    } catch (error) {
+      reportRuntimeBridgeError(error);
+      return undefined;
+    }
+  }
+
+  const syncRuntimePending = (
+    sessionId: string | null | undefined,
+    pending: boolean,
+    kind: PendingActionKind,
+  ): Promise<void> =>
+    sessionId
+      ? setLegacyPendingAction(sessionId, pending, kind).catch(reportRuntimeBridgeError)
+      : Promise.resolve();
+
+  /** 用户新输入已写入历史：更新排序；普通查看和运行时落盘不会走这里。 */
+  async function recordUserChatActivity(sessionId: string) {
+    const entry = agents.get(sessionId);
+    if (!entry || !sessionHasUserInput(entry.agent.getPersistableSnapshot().history)) return;
+    await ensureSessionTitle(sessionId, entry.agent.getPersistableSnapshot().history, {
+      updateActivity: true,
+    });
+    await syncSessionsFromDisk();
+  }
+
   /** 创建指向特定会话的完成落盘回调（assistantComplete/rewind） */
   function makeOnPersist(sessionId: string) {
     return () => {
-      const entry = agents.get(sessionId);
-      if (entry) {
-        setSessionRuntime(sessionId, {
-          busy: entry.agent.busy,
-          inFlight: entry.agent.isInFlight(),
-        });
-      }
-      void persistSession(sessionId);
-      const mutated = getPendingMutatedPaths();
-      if (mutated.length > 0) {
-        const coding = getCottageConfig().codingIndex;
-        if (coding?.enabled !== false && coding?.autoOnMutate !== false) {
-          void incrementalSymbolIndex(mutated).catch(() => { /* silent */ });
+      // CottageAgent 在 finally 中才会清除 busy / inFlight；完成事件先于该 finally
+      // 发出，故推迟到当前调用栈结束后读取，避免历史列表遗留 Loading 状态。
+      queueMicrotask(() => {
+        const entry = agents.get(sessionId);
+        if (entry) {
+          const pending = sessionHasPendingInteraction(sessionId);
+          const plan = getActivePlanContext(sessionId);
+          const planStillActive = Boolean(
+            plan && !['completed', 'failed', 'cancelled'].includes(plan.run.status),
+          );
+          const settled =
+            !entry.agent.busy &&
+            !entry.agent.isInFlight() &&
+            !pending &&
+            !planStillActive;
+          const previousState = sessionRuntimeStatus.value[sessionId]?.state;
+          const runtimePatch: Partial<Omit<SessionRuntimeStatus, 'updatedAt'>> = {
+            busy: entry.agent.busy,
+            inFlight: entry.agent.isInFlight(),
+            approval: pending || entry.agent.status.phase === 'approval',
+          };
+          // Agent 已在 finally 中确认回合结束时，不能再保留上一轮的 running。
+          // 失败、取消和恢复态仍由 runtime 事件保留，避免把真实故障伪装成完成。
+          if (
+            settled &&
+            !['failed', 'cancelled', 'frozen', 'recovery_required'].includes(
+              previousState ?? '',
+            )
+          ) {
+            runtimePatch.state = 'completed';
+          }
+          setSessionRuntime(sessionId, runtimePatch);
         }
-      }
+        void persistSession(sessionId);
+        const mutated = getPendingMutatedPaths();
+        if (mutated.length > 0) {
+          const coding = getCottageConfig().codingIndex;
+          if (coding?.enabled !== false && coding?.autoOnMutate !== false) {
+            void incrementalSymbolIndex(mutated).catch(() => { /* silent */ });
+          }
+        }
+      });
     };
   }
 
   /** 将实例注册进多实例表（已存在则直接返回） */
-  function registerAgent(sessionId: string, agent: CottageAgent): AgentEntry {
+  function registerAgent(sessionId: string, agent: CottageAgent): BrowserHostedAgent {
     const existing = agents.get(sessionId);
     if (existing) return existing;
     const onPersist = makeOnPersist(sessionId);
+    const onUserMessage = () => {
+      const latest = [...agent.getPersistableSnapshot().history]
+        .reverse()
+        .find((message) => message.role === 'user');
+      void beginLegacyRun(sessionId, {
+        source: 'chat',
+        messageId: latest?.id ?? crypto.randomUUID(),
+        text: latest?.userText ?? latest?.content ?? '',
+      }).catch(reportRuntimeBridgeError);
+      void recordUserChatActivity(sessionId);
+    };
+    agent.watch('userMessage', onUserMessage);
     agent.watch('assistantComplete', onPersist);
     agent.watch('rewind', onPersist);
     agent.watch('assistantComplete', () => notifyBackgroundComplete(sessionId));
+    agent.watch('turnFailed', () => {
+      void failLegacyRun(sessionId, 'Agent 回合执行失败')
+        .then(() => syncSessionsFromDisk())
+        .catch(reportRuntimeBridgeError);
+    });
+    agent.watch('recoveryRequired', () => {
+      void requireLegacyRecovery(
+        sessionId,
+        '暂存提交未能确认完整结果；可能存在工作区冲突或部分写入，需要用户检查后决定如何恢复',
+      )
+        .then(() => syncSessionsFromDisk())
+        .catch(reportRuntimeBridgeError);
+    });
+    agent.watch('stalled', () => {
+      void requireLegacyRecovery(
+        sessionId,
+        '模型未返回可确认的完成结果，需要用户决定是否重试',
+      )
+        .then(() => syncSessionsFromDisk())
+        .catch(reportRuntimeBridgeError);
+    });
+    agent.watch('assistantComplete', () => {
+      queueMicrotask(() => {
+        const context = getActivePlanContext(sessionId);
+        const settleRuntime = context?.run.status === 'failed'
+          ? failLegacyRun(sessionId, context.run.pendingReason ?? '计划执行失败')
+          : context?.run.status === 'cancelled'
+            ? cancelLegacyRun(sessionId, context.run.pendingReason ?? '计划已取消')
+            : context && context.run.status !== 'completed'
+              ? completeLegacyEffect(sessionId)
+              : completeLegacyRun(sessionId);
+        void settleRuntime
+          .then(() => syncSessionsFromDisk())
+          .catch(reportRuntimeBridgeError);
+      });
+    });
+    agent.watch('rewind', () => {
+      void freezeLegacyRun(sessionId, '当前回合已停止，保留在可恢复边界')
+        .then(() => syncSessionsFromDisk())
+        .catch(reportRuntimeBridgeError);
+    });
     // 延迟到事件分发结束后再切换模式（避免在监听器迭代中改工具表）
     agent.watch('assistantComplete', () => {
       setTimeout(() => {
@@ -461,7 +644,13 @@ export const useAgentStore = defineStore('agent', () => {
         void maybeExitCompletedPlanModeAfterTurn(sessionId);
       }, 0);
     });
-    const entry: AgentEntry = { sessionId, agent, persistTimer: null, onPersist };
+    const entry: BrowserHostedAgent = {
+      sessionId,
+      agent,
+      persistTimer: null,
+      onPersist,
+      onUserMessage,
+    };
     agents.set(sessionId, entry);
     return entry;
   }
@@ -503,6 +692,7 @@ export const useAgentStore = defineStore('agent', () => {
     cancelPendingStagedApproval('会话已关闭', sessionId);
     cancelPendingAsk('会话已关闭', sessionId);
     cancelAllCallInteractionsForSession(sessionId, '会话已关闭');
+    entry.agent.unwatch('userMessage', entry.onUserMessage);
     entry.agent.unwatch('assistantComplete', entry.onPersist);
     entry.agent.unwatch('rewind', entry.onPersist);
     if (entry.persistTimer) {
@@ -554,14 +744,88 @@ export const useAgentStore = defineStore('agent', () => {
     chatSessions.value = sortChatSessions(index.sessions);
     // staging.json 是后台会话待批准状态的持久化兜底；即使页面刷新，
     // 历史列表也应继续提醒用户，而不是等切回会话后才发现变更。
+    let summaries = [] as Awaited<ReturnType<typeof listRuntimeSummaries>>;
+    try {
+      await auditExpiredRuntimeRuns();
+      summaries = await listRuntimeSummaries();
+    } catch (error) {
+      reportRuntimeBridgeError(error);
+      return index;
+    }
+    const latestBySession = new Map(
+      summaries
+        .filter((summary) => !['completed', 'failed', 'cancelled'].includes(summary.status))
+        .map((summary) => [summary.sessionId, summary]),
+    );
+    const knownRuntimeSessions = new Set(summaries.map((summary) => summary.sessionId));
     await Promise.all(
       chatSessions.value.map(async (session) => {
         const persisted = await loadSessionStaging(session.id);
-        if (persisted?.entries.length) {
-          setSessionRuntime(session.id, { approval: true });
+        const existing = latestBySession.get(session.id);
+        if (!existing && !knownRuntimeSessions.has(session.id)) {
+          const snapshot = await loadSessionSnapshot(session.id);
+          const pendingCalls = pendingInteractionCallIds(snapshot.history).size > 0;
+          const pendingCallKind: PendingActionKind | undefined = snapshot.history
+            .flatMap((message) => message.toolCalls ?? [])
+            .find((call) => call.interaction?.status === 'pending')
+            ?.interaction?.kind === 'ask_user'
+              ? 'ask_user'
+              : pendingCalls
+                ? 'tool_approval'
+                : undefined;
+          const plans = await listActiveSessionPlans(session.id).catch(() => []);
+          const planStatus = plans.length === 1 ? plans[0]!.run.status : undefined;
+          const planPendingKind: PendingActionKind | undefined =
+            planStatus === 'awaiting_approval'
+              ? 'plan_approval'
+              : planStatus === 'awaiting_acceptance'
+                ? 'human_acceptance'
+                : planStatus === 'waiting_for_user'
+                  ? 'ask_user'
+                  : undefined;
+          if (
+            persisted?.entries.length ||
+            pendingCalls ||
+            planPendingKind ||
+            snapshot.runtime?.inFlight
+          ) {
+            await migrateLegacyRun(
+              session.id,
+              { source: 'legacy_session_migration' },
+              snapshot.runtime?.inFlight
+                ? undefined
+                : persisted?.entries.length
+                  ? 'staged_review'
+                  : pendingCallKind ?? planPendingKind,
+            ).catch(reportRuntimeBridgeError);
+          }
         }
       }),
     );
+    summaries = await listRuntimeSummaries().catch((error) => {
+      reportRuntimeBridgeError(error);
+      return summaries;
+    });
+    const projectedSessions = new Set<string>();
+    for (const summary of summaries) {
+      if (projectedSessions.has(summary.sessionId)) continue;
+      projectedSessions.add(summary.sessionId);
+      const pending = Boolean(summary.pendingActionKind);
+      const snapshot = await getRuntimeSnapshot(summary.runId);
+      const pendingAction = snapshot?.pendingActionId
+        ? snapshot.actions[snapshot.pendingActionId]
+        : undefined;
+      setSessionRuntime(summary.sessionId, {
+        state: summary.status,
+        runId: summary.runId,
+        pendingActionKind: summary.pendingActionKind,
+        pendingAction,
+        recovering: summary.status === 'running' && Boolean(snapshot?.replayEffect),
+        busy: ['queued', 'running', 'freeze_requested'].includes(summary.status),
+        inFlight: !['completed', 'failed', 'cancelled'].includes(summary.status),
+        approval: pending,
+      });
+    }
     return index;
   }
 
@@ -627,6 +891,7 @@ export const useAgentStore = defineStore('agent', () => {
           enabledToolsRef.value,
           packContext.packs,
         );
+        const hostCapabilities = await resolveRuntimeHostCapabilities();
         return createCottageAgent({
           chat_history: snapshot.history,
           llm_history: snapshot.llmHistory,
@@ -641,6 +906,7 @@ export const useAgentStore = defineStore('agent', () => {
           projectInstructionsBlock: promptContext.projectInstructionsBlock,
           packPromptOverlays: packContext.promptOverlays,
           resolvedCapabilities: capabilities,
+          hostCapabilities,
           cottageServiceClient: useCottageServiceStore().isConnected()
             ? useCottageServiceStore().getClient() ?? undefined
             : undefined,
@@ -953,8 +1219,12 @@ export const useAgentStore = defineStore('agent', () => {
 
   function findPlanSection(
     planId: string,
+    sessionId = activeChatIdRef.value ?? undefined,
   ): Extract<CottageSection, { type: 'plan' }> | undefined {
-    const instance = chatRef.value;
+    const instance = sessionId
+      ? agents.get(sessionId)?.agent ??
+        (sessionId === activeChatIdRef.value ? chatRef.value : null)
+      : null;
     if (!instance) return undefined;
     for (const message of instance.messages) {
       const section = message.sections.find(
@@ -966,13 +1236,22 @@ export const useAgentStore = defineStore('agent', () => {
     return undefined;
   }
 
-  function getActivePlanContext(): {
+  function getActivePlanContext(sessionId = activeChatIdRef.value ?? undefined): {
     definition: PlanDefinition;
     run: PlanRun;
   } | null {
+    if (sessionId) {
+      const stored = planContexts.get(sessionId);
+      if (stored && stored.definition.id === stored.run.planId) return stored;
+    }
     const definition = activePlanDefinitionRef.value;
     const run = activePlanRunRef.value;
-    if (!definition || !run || definition.id !== run.planId) return null;
+    if (
+      !definition ||
+      !run ||
+      definition.id !== run.planId ||
+      (sessionId && definition.sessionId !== sessionId)
+    ) return null;
     return { definition, run };
   }
 
@@ -997,13 +1276,18 @@ export const useAgentStore = defineStore('agent', () => {
     activePlanIdRef.value = stored.definition.id;
     activePlanDefinitionRef.value = stored.definition;
     activePlanRunRef.value = stored.run;
+    planContexts.set(stored.definition.sessionId, {
+      definition: stored.definition,
+      run: stored.run,
+    });
     return true;
   }
 
   function syncPlanSection(definition: PlanDefinition, run: PlanRun) {
-    const instance = chatRef.value;
+    const instance = agents.get(definition.sessionId)?.agent ??
+      (definition.sessionId === activeChatIdRef.value ? chatRef.value : null);
     if (!instance) return;
-    const existing = findPlanSection(definition.id);
+    const existing = findPlanSection(definition.id, definition.sessionId);
     if (existing) {
       existing.definition = definition;
       existing.run = run;
@@ -1031,12 +1315,20 @@ export const useAgentStore = defineStore('agent', () => {
     }
     const controller = new PlanUiController(planRepository, {
       project: (committedDefinition, committedRun) => {
+        planContexts.set(committedDefinition.sessionId, {
+          definition: committedDefinition,
+          run: committedRun,
+        });
+        if (committedDefinition.sessionId !== activeChatIdRef.value) {
+          syncPlanSection(committedDefinition, committedRun);
+          return;
+        }
         activePlanIdRef.value = committedDefinition.id;
         activePlanDefinitionRef.value = committedDefinition;
         activePlanRunRef.value = committedRun;
         syncPlanSection(committedDefinition, committedRun);
       },
-      persistChat: persistCurrentChat,
+      persistChat: () => persistSession(definition.sessionId),
     });
     let committedRun: PlanRun;
     try {
@@ -1054,11 +1346,17 @@ export const useAgentStore = defineStore('agent', () => {
       if (error instanceof PlanRepositoryError && error.detail.actualCommitId) {
         const latest = await planRepository.load(definition.id);
         if (latest) {
-          activePlanIdRef.value = latest.definition.id;
-          activePlanDefinitionRef.value = latest.definition;
-          activePlanRunRef.value = latest.run;
+          planContexts.set(latest.definition.sessionId, {
+            definition: latest.definition,
+            run: latest.run,
+          });
+          if (latest.definition.sessionId === activeChatIdRef.value) {
+            activePlanIdRef.value = latest.definition.id;
+            activePlanDefinitionRef.value = latest.definition;
+            activePlanRunRef.value = latest.run;
+          }
           syncPlanSection(latest.definition, latest.run);
-          await persistCurrentChat();
+          await persistSession(latest.definition.sessionId);
         }
       }
       throw error;
@@ -1083,7 +1381,7 @@ export const useAgentStore = defineStore('agent', () => {
     draft: PlanDraft,
     sessionId: string,
   ): Promise<{ definition: PlanDefinition; run: PlanRun }> {
-    const activeContext = getActivePlanContext();
+    const activeContext = getActivePlanContext(sessionId);
     if (
       !draft.planId &&
       activeContext &&
@@ -1094,10 +1392,9 @@ export const useAgentStore = defineStore('agent', () => {
           '修订时必须提交 planId 与 baseRevision；如要新建请先取消当前计划。',
       );
     }
-    const previous =
-      draft.planId && activePlanDefinitionRef.value?.id === draft.planId
-        ? activePlanDefinitionRef.value
-        : null;
+    const previous = draft.planId && activeContext?.definition.id === draft.planId
+      ? activeContext.definition
+      : null;
     if (
       previous &&
       draft.baseRevision !== undefined &&
@@ -1122,11 +1419,11 @@ export const useAgentStore = defineStore('agent', () => {
       if (!validation.valid) {
         throw new Error(
           `验收项「${criterion.description}」无效：${validation.reason ?? '配置不受支持'}。` +
-            '请改用当前已注册的浏览器验证器或 user.acceptance。',
+            '请改用当前宿主已注册的验证器或 user.acceptance。',
         );
       }
     }
-    const previousRun = activePlanRunRef.value;
+    const previousRun = activeContext?.run ?? null;
     const transition = planRunner.submitRevision(
       definition,
       previous,
@@ -1135,17 +1432,23 @@ export const useAgentStore = defineStore('agent', () => {
     );
     const run = transition.run;
     await commitPlan(definition, run, transition.event);
+    await syncRuntimePending(sessionId, true, 'plan_approval');
     if (previous) releasePlanWriter(definition.id);
     return { definition, run };
   }
 
-  async function approvePlanRevision(planId: string, revision: number): Promise<PlanRun> {
-    const current = getActivePlanContext();
+  async function approvePlanRevision(
+    planId: string,
+    revision: number,
+    sessionId?: string,
+  ): Promise<PlanRun> {
+    const current = getActivePlanContext(sessionId);
     const definition =
       current?.definition.id === planId && current.definition.revision === revision
         ? current.definition
         : await loadPlanDefinition(planId, revision);
     if (!definition) throw new Error('找不到待批准的计划版本');
+    await syncRuntimePending(definition.sessionId, false, 'plan_approval');
     const baseRun = current?.run ?? createPlanRun(definition);
     let run = planRunner.approveRevision(definition, baseRun).run;
     const first = nextReadyStep(definition, run);
@@ -1159,8 +1462,8 @@ export const useAgentStore = defineStore('agent', () => {
     return run;
   }
 
-  async function startPlanStep(stepId: string): Promise<PlanRun> {
-    const context = getActivePlanContext();
+  async function startPlanStep(stepId: string, sessionId?: string): Promise<PlanRun> {
+    const context = getActivePlanContext(sessionId);
     if (!context) throw new Error('当前没有活动计划');
     const state = context.run.stepStates[stepId];
     if (!state || (state.status !== 'ready' && state.status !== 'blocked')) {
@@ -1201,8 +1504,8 @@ export const useAgentStore = defineStore('agent', () => {
     stepId: string;
     summary: string;
     changedFiles?: string[];
-  }): Promise<PlanRun> {
-    const context = getActivePlanContext();
+  }, sessionId?: string): Promise<PlanRun> {
+    const context = getActivePlanContext(sessionId);
     if (!context) throw new Error('当前没有活动计划');
     const step = context.definition.steps.find((item) => item.id === input.stepId);
     const state = context.run.stepStates[input.stepId];
@@ -1282,8 +1585,8 @@ export const useAgentStore = defineStore('agent', () => {
     return run;
   }
 
-  async function blockPlanStep(stepId: string, reason: string): Promise<PlanRun> {
-    const context = getActivePlanContext();
+  async function blockPlanStep(stepId: string, reason: string, sessionId?: string): Promise<PlanRun> {
+    const context = getActivePlanContext(sessionId);
     if (!context) throw new Error('当前没有活动计划');
     const state = context.run.stepStates[stepId];
     if (!state) throw new Error(`步骤不存在：${stepId}`);
@@ -1299,8 +1602,8 @@ export const useAgentStore = defineStore('agent', () => {
     return run;
   }
 
-  async function requestPlanRevision(reason: string): Promise<PlanRun> {
-    const context = getActivePlanContext();
+  async function requestPlanRevision(reason: string, sessionId?: string): Promise<PlanRun> {
+    const context = getActivePlanContext(sessionId);
     if (!context) throw new Error('当前没有活动计划');
     const transition = planRunner.requestRevision(
       context.run,
@@ -1335,7 +1638,7 @@ export const useAgentStore = defineStore('agent', () => {
       ...failed,
       ...unverified,
       ...(!failed.length && !unverified.length && decisive.length && !hasMachineVerification
-        ? [{ description: '当前只有浏览器结构检查，仍需人工验收' }]
+        ? [{ description: '当前宿主只有结构检查，仍需人工验收' }]
         : []),
     ].map((result) => result.description ?? '未覆盖项');
     return {
@@ -1347,7 +1650,7 @@ export const useAgentStore = defineStore('agent', () => {
           ? undefined
           : verdict === 'fail'
             ? `有 ${failed.length} 项验证失败`
-            : '仍有当前浏览器无法机器验证或需要人工验收的项目',
+            : '仍有当前宿主无法机器验证或需要人工验收的项目',
       runAt: Date.now(),
       manifestPathCount,
       acceptanceFileCount: 0,
@@ -1355,8 +1658,8 @@ export const useAgentStore = defineStore('agent', () => {
     };
   };
 
-  async function completePlanRun(summary: string): Promise<PlanRun> {
-    const context = getActivePlanContext();
+  async function completePlanRun(summary: string, sessionId?: string): Promise<PlanRun> {
+    const context = getActivePlanContext(sessionId);
     if (!context) throw new Error('当前没有活动计划');
     const incomplete = context.definition.steps.filter(
       (step) =>
@@ -1460,12 +1763,19 @@ export const useAgentStore = defineStore('agent', () => {
       ...transition.event,
       detail: { summary, verdict: report.verdict, hasHumanCriterion },
     }, manifest);
+    if (status === 'awaiting_acceptance') {
+      await syncRuntimePending(
+        context.definition.sessionId,
+        true,
+        'human_acceptance',
+      );
+    }
     if (status !== 'running') releasePlanWriter(context.definition.id);
     return run;
   }
 
-  async function failPlanRun(reason: string): Promise<PlanRun> {
-    const context = getActivePlanContext();
+  async function failPlanRun(reason: string, sessionId?: string): Promise<PlanRun> {
+    const context = getActivePlanContext(sessionId);
     if (!context) throw new Error('当前没有活动计划');
     const run: PlanRun = {
       ...context.run,
@@ -1478,12 +1788,13 @@ export const useAgentStore = defineStore('agent', () => {
       at: Date.now(),
       detail: { reason },
     });
+    await failLegacyRun(context.definition.sessionId, reason).catch(reportRuntimeBridgeError);
     releasePlanWriter(context.definition.id);
     return run;
   }
 
-  async function handlePlanGuardBlocked(reason: string) {
-    const context = getActivePlanContext();
+  async function handlePlanGuardBlocked(reason: string, sessionId?: string) {
+    const context = getActivePlanContext(sessionId);
     if (!context || context.run.status === 'awaiting_approval') return;
     const run: PlanRun = {
       ...context.run,
@@ -1497,6 +1808,7 @@ export const useAgentStore = defineStore('agent', () => {
       stepId: run.currentStepId,
       detail: { reason },
     });
+    await syncRuntimePending(context.definition.sessionId, true, 'ask_user');
     releasePlanWriter(context.definition.id);
   }
 
@@ -1504,8 +1816,9 @@ export const useAgentStore = defineStore('agent', () => {
     report: ToolMutationReport,
     risk: 'read' | 'write' | 'external' | 'destructive' | 'control',
     predictedPaths: string[],
+    sessionId?: string,
   ) {
-    const context = getActivePlanContext();
+    const context = getActivePlanContext(sessionId);
     if (!context) return;
     const stepId = context.run.currentStepId;
     const state = stepId ? context.run.stepStates[stepId] : undefined;
@@ -1548,8 +1861,8 @@ export const useAgentStore = defineStore('agent', () => {
     });
   }
 
-  async function recordPlanGuardExternalCall(succeeded: boolean) {
-    const context = getActivePlanContext();
+  async function recordPlanGuardExternalCall(succeeded: boolean, sessionId?: string) {
+    const context = getActivePlanContext(sessionId);
     if (!context || context.run.status !== 'running') return;
     const externalCalls = context.run.counters.externalCalls + 1;
     const run: PlanRun = {
@@ -1567,8 +1880,9 @@ export const useAgentStore = defineStore('agent', () => {
 
   async function runPlanResearch(
     questions: string[],
+    sessionId?: string,
   ): Promise<Array<{ question: string; summary: string }>> {
-    const context = getActivePlanContext();
+    const context = getActivePlanContext(sessionId);
     const stepId = context?.run.currentStepId;
     const step = context?.definition.steps.find((item) => item.id === stepId);
     if (!context || !stepId || !step) throw new Error('当前没有活动计划步骤');
@@ -1581,6 +1895,7 @@ export const useAgentStore = defineStore('agent', () => {
     }));
     const packContext = await resolvePackContext();
     const capabilities = capabilitiesForAgent(enabledToolsRef.value, packContext.packs);
+    const hostCapabilities = await resolveRuntimeHostCapabilities();
 
     const results = await Promise.all(
       questions.slice(0, 3).map(async (question) => {
@@ -1593,6 +1908,7 @@ export const useAgentStore = defineStore('agent', () => {
           projectInstructionsBlock: promptContext.projectInstructionsBlock,
           packPromptOverlays: packContext.promptOverlays,
           resolvedCapabilities: capabilities,
+          hostCapabilities,
         });
         await child.next(
           `你是计划步骤的临时只读研究执行器。只使用已提供的读取工具回答问题，` +
@@ -1643,18 +1959,20 @@ export const useAgentStore = defineStore('agent', () => {
   function buildPlanCallbacks(sessionId: string): PlanToolCallbacks {
     return {
       registerPlan: (draft) => registerPlanDraft(draft, sessionId),
-      approvePlan: approvePlanRevision,
-      startStep: startPlanStep,
-      completeStep: completePlanStep,
-      blockStep: blockPlanStep,
-      requestRevision: requestPlanRevision,
-      completeRun: completePlanRun,
-      failRun: failPlanRun,
-      runResearch: runPlanResearch,
-      getActivePlan: getActivePlanContext,
-      onGuardBlocked: handlePlanGuardBlocked,
-      onGuardMutation: recordPlanGuardMutation,
-      onGuardExternalCall: recordPlanGuardExternalCall,
+      approvePlan: (planId, revision) => approvePlanRevision(planId, revision, sessionId),
+      startStep: (stepId) => startPlanStep(stepId, sessionId),
+      completeStep: (input) => completePlanStep(input, sessionId),
+      blockStep: (stepId, reason) => blockPlanStep(stepId, reason, sessionId),
+      requestRevision: (reason) => requestPlanRevision(reason, sessionId),
+      completeRun: (summary) => completePlanRun(summary, sessionId),
+      failRun: (reason) => failPlanRun(reason, sessionId),
+      runResearch: (questions) => runPlanResearch(questions, sessionId),
+      getActivePlan: () => getActivePlanContext(sessionId),
+      onGuardBlocked: (reason) => handlePlanGuardBlocked(reason, sessionId),
+      onGuardMutation: (report, risk, paths) =>
+        recordPlanGuardMutation(report, risk, paths, sessionId),
+      onGuardExternalCall: (succeeded) =>
+        recordPlanGuardExternalCall(succeeded, sessionId),
     };
   }
 
@@ -1681,6 +1999,8 @@ export const useAgentStore = defineStore('agent', () => {
           type: 'paused_for_chat_mode',
           at: Date.now(),
         });
+        await freezeLegacyRun(context.definition.sessionId, '用户切换到对话模式，计划已暂停')
+          .catch(reportRuntimeBridgeError);
         releasePlanWriter(context.definition.id);
       }
     }
@@ -1709,7 +2029,10 @@ export const useAgentStore = defineStore('agent', () => {
 
   async function approvePlan() {
     const sessionId = activeChatIdRef.value;
-    if (resolvePendingPlanApproval('approved', sessionId)) return;
+    if (resolvePendingPlanApproval('approved', sessionId)) {
+      await syncRuntimePending(sessionId, false, 'plan_approval');
+      return;
+    }
     const context = getActivePlanContext();
     if (!context || context.run.status !== 'awaiting_approval') return;
     await approvePlanRevision(context.definition.id, context.definition.revision);
@@ -1723,6 +2046,11 @@ export const useAgentStore = defineStore('agent', () => {
       throw new Error('执行中的计划需要先暂停才能修订');
     }
     resolvePendingPlanApproval('adjust', activeChatIdRef.value);
+    await syncRuntimePending(
+      context.definition.sessionId,
+      false,
+      'plan_approval',
+    );
     await registerPlanDraft(
       {
         ...draft,
@@ -1735,7 +2063,10 @@ export const useAgentStore = defineStore('agent', () => {
 
   async function adjustPlan() {
     const sessionId = activeChatIdRef.value;
-    if (resolvePendingPlanApproval('adjust', sessionId)) return;
+    if (resolvePendingPlanApproval('adjust', sessionId)) {
+      await syncRuntimePending(sessionId, false, 'plan_approval');
+      return;
+    }
     const context = getActivePlanContext();
     if (!context) return;
     const transition = planRunner.requestRevision(context.run, '用户要求调整计划');
@@ -1759,6 +2090,7 @@ export const useAgentStore = defineStore('agent', () => {
     };
     try {
       const resolved = resolvePendingPlanApproval('adjust', sessionId, text);
+      await syncRuntimePending(sessionId, false, 'plan_approval');
       if (!resolved) {
         const transition = planRunner.requestRevision(
           context.run,
@@ -1781,11 +2113,14 @@ export const useAgentStore = defineStore('agent', () => {
     const sessionId = activeChatIdRef.value;
     pendingPlanRevisionFeedbackRef.value = null;
     const resolvedApproval = resolvePendingPlanApproval('cancel', sessionId);
+    await syncRuntimePending(sessionId, false, 'plan_approval');
     if (!resolvedApproval && chatRef.value?.busy) chatRef.value.abort();
     const context = getActivePlanContext();
     if (!context) return;
     const transition = planRunner.cancelRun(context.run);
     await commitPlan(context.definition, transition.run, transition.event);
+    await cancelLegacyRun(context.definition.sessionId, '用户取消了计划')
+      .catch(reportRuntimeBridgeError);
     releasePlanWriter(context.definition.id);
   }
 
@@ -1804,6 +2139,9 @@ export const useAgentStore = defineStore('agent', () => {
       at: Date.now(),
       detail: { reason },
     });
+    await freezeLegacyRun(context.definition.sessionId, reason).catch(
+      reportRuntimeBridgeError,
+    );
     releasePlanWriter(context.definition.id);
   }
 
@@ -1822,10 +2160,20 @@ export const useAgentStore = defineStore('agent', () => {
     await commitPlan(context.definition, run, transition.event);
   }
 
-  async function continuePlan() {
-    const instance = chatRef.value;
-    const context = getActivePlanContext();
+  async function continuePlan(sessionId = activeChatIdRef.value ?? undefined) {
+    const instance = sessionId
+      ? agents.get(sessionId)?.agent ??
+        (sessionId === activeChatIdRef.value ? chatRef.value : null)
+      : null;
+    const context = getActivePlanContext(sessionId);
     if (!instance || !context || instance.busy) return;
+    if (sessionId) {
+      const runtimeReady = await prepareLegacyResume(sessionId).catch((error) => {
+        reportRuntimeBridgeError(error);
+        return false;
+      });
+      if (!runtimeReady) return;
+    }
     let run = context.run;
     if (run.status !== 'running') {
       const blockedStepId = run.currentStepId;
@@ -1956,6 +2304,12 @@ export const useAgentStore = defineStore('agent', () => {
       type: 'accepted_by_user',
       at: Date.now(),
     });
+    await syncRuntimePending(
+      context.definition.sessionId,
+      false,
+      'human_acceptance',
+    );
+    await completeLegacyRun(context.definition.sessionId).catch(reportRuntimeBridgeError);
     releasePlanWriter(context.definition.id);
     await maybeExitCompletedPlanModeAfterTurn(context.definition.sessionId);
   }
@@ -2001,6 +2355,12 @@ export const useAgentStore = defineStore('agent', () => {
       detail: { criterionIds: ids, note },
     });
     if (allAccepted) {
+      await syncRuntimePending(
+        context.definition.sessionId,
+        false,
+        'human_acceptance',
+      );
+      await completeLegacyRun(context.definition.sessionId).catch(reportRuntimeBridgeError);
       await maybeExitCompletedPlanModeAfterTurn(context.definition.sessionId);
     }
   }
@@ -2070,14 +2430,20 @@ export const useAgentStore = defineStore('agent', () => {
     if (!context) return;
     pendingPlanRevisionFeedbackRef.value = null;
     resolvePendingPlanApproval('cancel', activeChatIdRef.value);
+    await syncRuntimePending(context.definition.sessionId, false, 'plan_approval');
     const run: PlanRun = { ...context.run, archivedAt: Date.now(), updatedAt: Date.now() };
     await commitPlan(context.definition, run, {
       type: 'archived',
       at: Date.now(),
     });
+    if (!['completed', 'failed', 'cancelled'].includes(context.run.status)) {
+      await freezeLegacyRun(context.definition.sessionId, '计划已归档')
+        .catch(reportRuntimeBridgeError);
+    }
     activePlanIdRef.value = null;
     activePlanDefinitionRef.value = null;
     activePlanRunRef.value = null;
+    planContexts.delete(context.definition.sessionId);
     planMode.value = false;
     await applyMountedChatRuntime();
   }
@@ -2125,7 +2491,7 @@ export const useAgentStore = defineStore('agent', () => {
       throw new Error(`当前会话正在使用计划 ${current.definition.id}，请先归档后再打开另一个计划`);
     }
     if (stored.definition.sessionId !== activeChatIdRef.value) {
-      await switchChat(stored.definition.sessionId);
+      await switchChat(stored.definition.sessionId, { eager: true });
     }
     if (stored.run.archivedAt && !['completed', 'failed', 'cancelled'].includes(stored.run.status)) {
       await unarchivePlan(planId);
@@ -2136,6 +2502,10 @@ export const useAgentStore = defineStore('agent', () => {
       activePlanIdRef.value = stored.definition.id;
       activePlanDefinitionRef.value = stored.definition;
       activePlanRunRef.value = stored.run;
+      planContexts.set(stored.definition.sessionId, {
+        definition: stored.definition,
+        run: stored.run,
+      });
       planMode.value = true;
       syncPlanSection(stored.definition, stored.run);
       await applyMountedChatRuntime();
@@ -2199,6 +2569,7 @@ export const useAgentStore = defineStore('agent', () => {
     activePlanIdRef.value = stored.definition.id;
     activePlanDefinitionRef.value = stored.definition;
     activePlanRunRef.value = run;
+    planContexts.set(sessionId, { definition: stored.definition, run });
     planMode.value = true;
     syncPlanSection(stored.definition, run);
     if (chatRef.value?.getAgentMode() !== 'plan' && !chatRef.value?.busy) {
@@ -2262,9 +2633,8 @@ export const useAgentStore = defineStore('agent', () => {
   }
 
   async function continueActivePlanAfterTurn(sessionId: string) {
-    if (sessionId !== activeChatIdRef.value) return;
-    const context = getActivePlanContext();
-    const instance = chatRef.value;
+    const context = getActivePlanContext(sessionId);
+    const instance = agents.get(sessionId)?.agent ?? null;
     if (!context || !instance || context.run.status !== 'running') return;
     if (getPendingPlanApproval(sessionId) || instance.busy) return;
     const transition = planRunner.recordTurnCompleted(
@@ -2273,10 +2643,12 @@ export const useAgentStore = defineStore('agent', () => {
     );
     await commitPlan(context.definition, transition.run, transition.event);
     if (transition.run.status === 'paused') {
+      await freezeLegacyRun(sessionId, transition.run.pendingReason ?? '计划已在安全边界暂停')
+        .catch(reportRuntimeBridgeError);
       releasePlanWriter(context.definition.id);
       return;
     }
-    await continuePlan();
+    await continuePlan(sessionId);
   }
 
   /**
@@ -2336,11 +2708,15 @@ export const useAgentStore = defineStore('agent', () => {
     activeTaskIdRef.value = null;
     activeChatId.value = null;
     activeTaskId.value = null;
+    preloadingChatSessionIdRef.value = null;
+    chatMountGenRef.value += 1;
+    pendingBackgroundMount = null;
     chatSessions.value = [];
     taskSignalsMapRef.value = new Map();
     orchestratorRef.value = null;
     activeOrchestrationIdRef.value = null;
     sessionRuntimeStatus.value = {};
+    planContexts.clear();
     setActiveInteractionSession(null);
   }
 
@@ -2353,15 +2729,44 @@ export const useAgentStore = defineStore('agent', () => {
   /** 挂载聊天实例到指定会话 */
   async function mountChat(sessionId: string, options?: MountChatOptions) {
     const opGen = ++chatMountGenRef.value;
-    chatMountingRef.value = true;
+    const showMounting = options?.background !== true;
+    if (showMounting) chatMountingRef.value = true;
     try {
       await mountChatInner(sessionId, opGen, options);
+    } catch (error) {
+      // 切换会话前已解绑旧 Agent；失败必须保留目标会话和真实原因，
+      // 不能只留下“Agent 未就绪”的无信息空态。
+      if (opGen === chatMountGenRef.value) {
+        chatRef.value = null;
+        chat.value = null;
+        activeChatIdRef.value = sessionId;
+        activeChatId.value = sessionId;
+        setActiveInteractionSession(null);
+        lastMountErrorRef.value = formatWorkspaceFsError(error);
+      }
     } finally {
       // 仅当没有更新的挂载操作时才结束加载态，避免误关最新挂载的 loading
-      if (opGen === chatMountGenRef.value) {
+      if (showMounting && opGen === chatMountGenRef.value) {
         chatMountingRef.value = false;
       }
     }
+  }
+
+  /**
+   * 历史会话切入后立即后台预加载。输入框保持可编辑；发送时若尚未完成，
+   * ensureChatMounted() 会等待同一个 promise，而不是重复创建 Agent。
+   */
+  function preloadChatInBackground(sessionId: string) {
+    const promise = mountChat(sessionId, { background: true });
+    const pending = { sessionId, promise };
+    pendingBackgroundMount = pending;
+    void promise.finally(() => {
+      if (pendingBackgroundMount !== pending) return;
+      pendingBackgroundMount = null;
+      if (preloadingChatSessionIdRef.value === sessionId) {
+        preloadingChatSessionIdRef.value = null;
+      }
+    });
   }
 
   /** mountChat 的实际实现（外层负责维护 mounting 加载态） */
@@ -2472,6 +2877,25 @@ export const useAgentStore = defineStore('agent', () => {
       }
     }
 
+    const legacyStaging = !isTask
+      ? await loadSessionStaging(sessionId).catch(() => null)
+      : null;
+    if (
+      !isTask &&
+      sessionHasUserInput(history) &&
+      !snapshot.runtime?.inFlight &&
+      pendingInteractionCallIds(history).size === 0 &&
+      !getActivePlanContext(sessionId) &&
+      !legacyStaging?.entries.length
+    ) {
+      // A completion callback can race with the browser's background freeze.
+      // These guards establish that no work or user decision remains, so an
+      // old running/frozen marker is safe to settle instead of blocking the composer.
+      await completeLegacyRun(sessionId).catch(reportRuntimeBridgeError);
+      await finalizeLegacyCompletedSession(sessionId).catch(reportRuntimeBridgeError);
+      await ensureLegacyCompletedSession(sessionId).catch(reportRuntimeBridgeError);
+    }
+
     const signals = taskId ? getTaskSignals(taskId) : undefined;
     let promptContext: Awaited<
       ReturnType<typeof loadWorkspaceAgentPromptContext>
@@ -2522,6 +2946,7 @@ export const useAgentStore = defineStore('agent', () => {
         projectInstructionsBlock: promptContext.projectInstructionsBlock,
         packPromptOverlays: packContext.promptOverlays,
         resolvedCapabilities: capabilities,
+        hostCapabilities: await resolveRuntimeHostCapabilities(),
         cottageServiceClient: useCottageServiceStore().isConnected()
           ? useCottageServiceStore().getClient() ?? undefined
           : undefined,
@@ -2543,13 +2968,86 @@ export const useAgentStore = defineStore('agent', () => {
         planCallbacks:
           chatMode === 'plan' ? buildPlanCallbacks(sessionId) : undefined,
         sessionId,
-        onInFlightUpdate: () => {
+        onInFlightUpdate: (draft) => {
           const cur = sessionRuntimeStatus.value[sessionId];
           if (!cur?.busy) setSessionRuntime(sessionId, { busy: true, inFlight: true });
           schedulePersist(sessionId);
+          void checkpointLegacyDraft(
+            sessionId,
+            draft.content,
+            draft.reasoning,
+          ).catch(reportRuntimeBridgeError);
         },
+        onStagingCommitStarted: async () => {
+          await setLegacyPendingAction(sessionId, false);
+          await startLegacyEffect(
+            sessionId,
+            'workspace_commit',
+            'stagedChanges',
+            'atomic',
+          );
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+            await freezeLegacyRun(
+              sessionId,
+              '浏览器页面已进入后台，原子提交完成后将在持久化边界冻结',
+            );
+          }
+        },
+        onStagingCommitCompleted: () => completeLegacyEffect(sessionId),
         onStatusUpdate: (status: AgentStatus) => {
-          setSessionRuntime(sessionId, { approval: status.phase === 'approval' });
+          const approval = status.phase === 'approval';
+          const active = status.phase !== 'idle';
+          const currentRuntime = sessionRuntimeStatus.value[sessionId];
+          setSessionRuntime(sessionId, {
+            // idle 是 CottageAgent finally 的终态通知，绝不能把已完成的
+            // runtime 从 completed 再提升为 running；最终 terminal 状态由
+            // assistantComplete/turnFailed 的运行时命令确认。
+            state: approval
+              ? 'waiting_user'
+              : active
+                ? 'running'
+                : currentRuntime?.state ?? 'completed',
+            busy: active && !approval,
+            inFlight: active,
+            approval,
+          });
+          void (async () => {
+            if (approval) {
+              await completeLegacyEffect(sessionId);
+              await setLegacyPendingAction(
+                sessionId,
+                true,
+                status.toolName === 'stagedChanges'
+                  ? 'staged_review'
+                  : isAskUserTool(status.toolName)
+                    ? 'ask_user'
+                  : 'tool_approval',
+              );
+            } else {
+              await setLegacyPendingAction(sessionId, false);
+              if (status.phase === 'idle') {
+                await completeLegacyEffect(sessionId);
+              } else if (status.phase === 'tool_call') {
+                const risk = toolRisk(status.toolName) ?? 'external';
+                await startLegacyEffect(
+                  sessionId,
+                  'tool',
+                  status.toolName,
+                  risk === 'read' || risk === 'write' ? 'replay' : 'never',
+                  { toolName: status.toolName, risk },
+                );
+              } else {
+                await startLegacyEffect(
+                  sessionId,
+                  'model',
+                  'model-turn',
+                  'replay',
+                  { phase: status.phase },
+                );
+              }
+            }
+            await syncSessionsFromDisk();
+          })().catch(reportRuntimeBridgeError);
         },
       });
     } catch (error) {
@@ -2682,6 +3180,18 @@ export const useAgentStore = defineStore('agent', () => {
   /** 确保聊天已挂载（未挂载则尝试挂载或重试） */
   async function ensureChatMounted(): Promise<CottageAgent | null> {
     if (chatRef.value) return chatRef.value;
+    const sessionId = activeChatIdRef.value;
+    const pending = pendingBackgroundMount;
+    if (sessionId && pending?.sessionId === sessionId) {
+      // 只有用户真的发送时，才把后台预加载提升为可见 loading。
+      chatMountingRef.value = true;
+      try {
+        await pending.promise;
+      } finally {
+        chatMountingRef.value = false;
+      }
+      if (chatRef.value) return chatRef.value;
+    }
     return retryChatMount();
   }
 
@@ -2970,6 +3480,7 @@ export const useAgentStore = defineStore('agent', () => {
       projectInstructionsBlock: promptContext.projectInstructionsBlock,
       packPromptOverlays: packContext.promptOverlays,
       resolvedCapabilities: capabilities,
+      hostCapabilities: await resolveRuntimeHostCapabilities(),
       cottageServiceClient: cottage.isConnected()
         ? cottage.getClient() ?? undefined
         : undefined,
@@ -2996,7 +3507,7 @@ export const useAgentStore = defineStore('agent', () => {
   }
 
   /** 切换到指定聊天会话 */
-  async function switchChat(sessionId: string) {
+  async function switchChat(sessionId: string, options?: SwitchChatOptions) {
     if (sessionId === activeChatIdRef.value && !activeTaskIdRef.value) return;
 
     const root = workspaceRoot();
@@ -3004,13 +3515,40 @@ export const useAgentStore = defineStore('agent', () => {
 
     chatMountingRef.value = true;
     try {
-      if (activePlanRunRef.value?.status === 'running') {
-        await pausePlan();
-      }
+      // 使上一个历史会话尚未结束的后台预加载失效；mountChatInner 会在
+      // 各异步边界检查代次，避免旧实例在切换后重新绑定到 UI。
+      chatMountGenRef.value += 1;
+      pendingBackgroundMount = null;
       await teardownCurrentChat();
       await setActiveChatSession(sessionId);
-      await mountChat(sessionId);
-      await syncSessionsFromDisk();
+
+      // ChatPanel 先从会话快照投影消息；Agent 在后台同时异步预加载，
+      // 不阻塞用户阅读和编辑输入内容。
+      activeTaskIdRef.value = null;
+      activeTaskId.value = null;
+      activeChatIdRef.value = sessionId;
+      activeChatId.value = sessionId;
+      lastMountErrorRef.value = null;
+      planMode.value = false;
+      activePlanIdRef.value = null;
+      activePlanDefinitionRef.value = null;
+      activePlanRunRef.value = null;
+
+      // 运行中、待用户处理或已在后台保活的会话不能延迟：它们需要立即
+      // 重新绑定 UI，才能继续流式输出、展示审批或执行恢复/解冻动作。
+      const runtime = sessionRuntimeStatus.value[sessionId];
+      const needsImmediateMount =
+        options?.eager === true ||
+        agents.has(sessionId) ||
+        Boolean(runtime?.inFlight || runtime?.approval);
+      if (needsImmediateMount) {
+        preloadingChatSessionIdRef.value = null;
+        await mountChat(sessionId);
+        await syncSessionsFromDisk();
+      } else {
+        preloadingChatSessionIdRef.value = sessionId;
+        preloadChatInBackground(sessionId);
+      }
     } finally {
       chatMountingRef.value = false;
     }
@@ -3067,6 +3605,59 @@ export const useAgentStore = defineStore('agent', () => {
     }
   }
 
+  async function resolveRunRecovery(decision: 'resume' | 'cancel') {
+    const sessionId = activeChatIdRef.value;
+    if (!sessionId) return;
+    const snapshot = await resolveLegacyRecovery(sessionId, decision);
+    if (decision === 'resume' && snapshot) {
+      await resumeHostedRuntime(sessionId, snapshot, false);
+    }
+    await syncSessionsFromDisk();
+  }
+
+  async function resolveCurrentRuntimeAction(resolution: JsonValue) {
+    const sessionId = activeChatIdRef.value;
+    if (!sessionId) return;
+    await resolveRuntimePendingAction(sessionId, resolution);
+    await syncSessionsFromDisk();
+  }
+
+  async function thawCurrentRun() {
+    const sessionId = activeChatIdRef.value;
+    if (!sessionId) return;
+    const snapshot = await thawLegacyRun(sessionId);
+    if (snapshot) await resumeHostedRuntime(sessionId, snapshot, true);
+    await syncSessionsFromDisk();
+  }
+
+  async function resumeHostedRuntime(
+    sessionId: string,
+    snapshot: RunSnapshot,
+    retryWithoutReplay: boolean,
+  ): Promise<void> {
+    const plan = getActivePlanContext(sessionId);
+    if (plan && !['completed', 'failed', 'cancelled'].includes(plan.run.status)) {
+      await continuePlan(sessionId);
+      return;
+    }
+    const hosted = agents.get(sessionId)?.agent;
+    if (!hosted || hosted.busy) return;
+    if (snapshot.replayEffect || retryWithoutReplay) {
+      const lastUser = [...hosted.messages]
+        .reverse()
+        .find((message) => message.role === 'user');
+      if (lastUser) {
+        await hosted.retryFromUserMessage(lastUser.id);
+        return;
+      }
+    }
+    if (hosted.getStagingStore() && !hosted.getStagingStore()!.isEmpty()) {
+      await hosted.restoreStagedReviewIfNeeded();
+      return;
+    }
+    await completeLegacyRun(sessionId);
+  }
+
   return {
     chat,
     chatSessions,
@@ -3081,6 +3672,7 @@ export const useAgentStore = defineStore('agent', () => {
     secretsVersion,
     lastMountError: lastMountErrorRef,
     chatMounting: chatMountingRef,
+    preloadingChatSessionId: preloadingChatSessionIdRef,
     reloadSecrets,
     ensureChatMounted,
     retryChatMount,
@@ -3091,6 +3683,9 @@ export const useAgentStore = defineStore('agent', () => {
     switchChat,
     togglePinChat,
     deleteChat,
+    resolveRunRecovery,
+    resolveCurrentRuntimeAction,
+    thawCurrentRun,
     mountTaskSession,
     persistCurrentChat,
     setEnabledToolGroups,
