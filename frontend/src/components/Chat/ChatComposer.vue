@@ -150,6 +150,7 @@ const props = withDefaults(
     contextWindow: number;
     contextTokensPercent: number;
     attachments?: ChatAttachment[];
+    submitMessage: (message: ComposedUserMessage) => Promise<boolean>;
   }>(),
   {
     mounting: false,
@@ -161,7 +162,6 @@ const props = withDefaults(
   },
 );
 const emit = defineEmits<{
-  send: [message: ComposedUserMessage];
   stop: [];
   toggleToolGroup: [groupId: OptionalToolGroupId, enabled: boolean];
   setSearchSource: [source: SearchSource | null];
@@ -882,7 +882,12 @@ function applyMentionSelection(entry: MentionEntry) {
 }
 async function send() {
   const ed = editorRef.value;
-  if (props.busy || switchingModel.value || !ed) return;
+  if (props.disabled || props.busy || sending.value || switchingModel.value || !ed) return;
+  const workspaceId = activeWorkspaceId.value;
+  const sessionId = agentStore.activeChatId;
+  const documentAtSend = ed.state.doc;
+  const attachments = [...props.attachments];
+  const presetId = activePresetConfig.value?.id;
   if (configurationIssue.value === 'no-model') {
     message.warning(t('chat.needModelToast'));
     return;
@@ -921,21 +926,25 @@ async function send() {
         listFilesUnderPath: (path) => workspace.listFiles(path),
       },
     );
-    if (!composed.llmContent.trim() && !props.attachments.length) return;
-    const presetId = activePresetConfig.value?.id;
-    if (presetId) {
-      setWorkspaceLastModelPresetId(activeWorkspaceId.value, presetId);
-    }
+    if (workspaceId !== activeWorkspaceId.value || sessionId !== agentStore.activeChatId) return;
+    if (!composed.llmContent.trim() && !attachments.length) return;
     setActiveChatReferencesForSend(uniqueRefs);
-    ed.commands.clearContent();
-    chatReferenceStore.clearReferences();
-    mention.value = null;
-    emit(
-      'send',
-      props.attachments.length
-        ? { ...composed, attachments: [...props.attachments] }
-        : composed,
+    const accepted = await props.submitMessage(
+      attachments.length ? { ...composed, attachments } : composed,
     );
+    if (!accepted) return;
+    if (presetId) {
+      setWorkspaceLastModelPresetId(workspaceId, presetId);
+    }
+    if (!ed.isDestroyed && workspaceId === activeWorkspaceId.value && sessionId === agentStore.activeChatId) {
+      if (ed.state.doc.eq(documentAtSend)) ed.commands.clearContent();
+      for (const reference of uniqueRefs) {
+        if (reference.id) chatReferenceStore.removeReference(reference.id);
+      }
+      mention.value = null;
+    }
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : String(error));
   } finally {
     sending.value = false;
   }

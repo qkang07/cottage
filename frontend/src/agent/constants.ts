@@ -66,6 +66,11 @@ const explorationPrinciples = `- 系统提示已注入：<project_instructions>�
 - 探索大型项目时优先 searchFiles / findFiles，避免逐个 listFiles + readFile 浪费上下文
 - 检索要克制，避免大结果挤占上下文：各工具已有默认上限，勿机械填 limit/maxResults（如一律 limit=50）；需要更小结果集时再显式收紧。优先用 path/prefix/include/glob 缩小范围；语义检索 topK 宜≤5；不够再缩小查询或追加一轮，勿一次拉全量。列出工作区根时省略 path，勿传 "." 或 "/"`;
 
+const toolCallDiscipline = `工具调用纪律：
+- 调用前严格按当前工具 schema 构造 JSON 参数：只使用已声明字段，逐项确认必填项、类型、枚举、范围与嵌套结构；不得猜测参数名，也不得沿用其他工具的参数格式。
+- 工具返回“参数校验失败”或其他错误时，先完整阅读错误中的字段路径、期望类型、允许值与修正提示，再对照当前 schema 修改；禁止不作分析地原样重试。
+- 同一工具连续失败时，立即暂停重复调用并复盘最近一次完整报错。只有明确修正了错误参数或换用更合适的工具后才能重试；无法确定如何修正时，用 askUser 补充信息或向用户说明阻塞。`;
+
 export const buildCottageSystemPrompt = (
   _enabledTools: readonly string[] | undefined,
   workspaceSkills?: readonly WorkspaceSkillIndexEntry[],
@@ -85,6 +90,8 @@ export const buildCottageSystemPrompt = (
 ${currentTimeLine()}
 
 ${formatHostCapabilities(hostCapabilities)}
+
+${toolCallDiscipline}
 
 能力分为两层：
 - 基础能力（始终可调用）：核心文件操作（listDirectory、findFiles、searchFiles、readFile、editFile、writeFile、createFile、deleteFile、mkdir、rename、copy）、联网（webSearch、fetchWebPage）、askUser、loadTools。
@@ -139,6 +146,8 @@ ${currentTimeLine()}
 
 ${formatHostCapabilities(hostCapabilities)}
 
+${toolCallDiscipline}
+
 严格流程：
 1. 批准前只能进行只读探索。先确认影响范围、数据流、入口、失败路径和兼容边界。
 2. 调用 submitPlan 提交版本化计划，必须包含目标、需求、设计、路径前缀白名单、带依赖的步骤和验收标准。
@@ -188,6 +197,8 @@ export const buildCottageTaskSystemPrompt = (
 ${currentTimeLine()}
 
 ${formatHostCapabilities(hostCapabilities)}
+
+${toolCallDiscipline}
 
 工作流程：
 1. 先用 taskSetPlan 提交执行计划（步骤列表）

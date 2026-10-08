@@ -7,7 +7,7 @@ import {
   MoonOutline,
   SettingsOutline,
   SunnyOutline } from '@vicons/ionicons5';
-import { ElButton } from 'element-plus';
+import { ElButton, ElDialog, ElDrawer } from 'element-plus';
 import CottageTooltip from '@/ui/CottageTooltip.vue';
 import {
   NIcon,
@@ -25,6 +25,7 @@ import CollapsedSidebarRail from '../FileBrowser/CollapsedSidebarRail.vue';
 import CottageServiceStatusButton from '../FileBrowser/CottageServiceStatusButton.vue';
 import VirtualWorkspaceUsage from '../FileBrowser/VirtualWorkspaceUsage.vue';
 import Preview from '../Preview/Preview.vue';
+import PreviewLeaveDialog from '../Preview/PreviewLeaveDialog.vue';
 import SettingsPanel from '../Settings/SettingsPanel.vue';
 import DebugPanel from '../DebugPanel/DebugPanel.vue';
 import WelcomePage from './WelcomePage.vue';
@@ -60,12 +61,26 @@ const { explorerMode } = storeToRefs(explorerModeStore);
 const { collapsed } = storeToRefs(sidebarStore);
 const { isDark } = storeToRefs(themeStore);
 const compactViewport = ref(false);
-const showFocusedMain = computed(
-  () => showMainPanel.value && !compactViewport.value,
-);
+const compactPanel = ref<'chat' | 'main'>('chat');
+const compactFilesOpen = ref(false);
+const mainView = ref<'preview' | 'review'>('preview');
+function openFiles() {
+  sidebarStore.expandSidebar('files');
+  compactFilesOpen.value = true;
+}
+function openMain(view: 'preview' | 'review') {
+  mainView.value = view;
+  compactPanel.value = 'main';
+  compactFilesOpen.value = false;
+}
+function openReview() {
+  openMain('review');
+  void nextTick(() => mainPanelRef.value?.focus());
+}
 /** 打开设置时定位到的 tab（如 cottage-service） */
 const settingsInitialTab = ref<string | undefined>();
 function openSettings(tab?: string) {
+  compactFilesOpen.value = false;
   settingsInitialTab.value = tab;
   if (!props.showSettingsInPreview) {
     emit('openSettingsInPreview');
@@ -88,12 +103,14 @@ const hasPendingStagedReview = computed(() => {
 });
 
 watch(explorerMode, (active) => {
+  if (active) openMain('preview');
   if (active && props.showSettingsInPreview) {
     closeSettings();
   }
 });
 
 watch(selectedPath, (path, prev) => {
+  if (path && path !== prev) openMain('preview');
   if (path && path !== prev && props.showSettingsInPreview) {
     closeSettings();
   }
@@ -101,6 +118,7 @@ watch(selectedPath, (path, prev) => {
 const leftWidth = ref(320);
 const rightWidth = ref(520);
 const contentRef = ref<HTMLElement | null>(null);
+const mainPanelRef = ref<HTMLElement | null>(null);
 /** 用户是否手动拖过右侧分割条；拖过之后不再自动重算预览/聊天比例 */
 let rightSplitUserAdjusted = false;
 /** 中栏有实质内容（文件预览 / 资源管理器 / 暂存审批）时才显示预览区 */
@@ -110,7 +128,35 @@ const showMainPanel = computed(
     explorerMode.value ||
     hasPendingStagedReview.value,
 );
+watch(hasPendingStagedReview, (pending) => {
+  if (pending) mainView.value = 'review';
+  else if (mainView.value === 'review') mainView.value = 'preview';
+}, { immediate: true });
+watch(() => workspaceStore.previewLoading, (loadingPreview) => {
+  if (loadingPreview && compactFilesOpen.value) openMain('preview');
+});
+watch(showMainPanel, (visible) => {
+  if (!visible) compactPanel.value = 'chat';
+});
+watch(() => workspaceStore.activeWorkspaceId, () => {
+  compactFilesOpen.value = false;
+  compactPanel.value = 'chat';
+});
+function clampPanels() {
+  if (compactViewport.value) return;
+  const total = contentRef.value?.clientWidth ?? window.innerWidth;
+  const mainMinimum = showMainPanel.value ? 280 : 0;
+  leftWidth.value = Math.max(180, Math.min(leftWidth.value, total - 220 - mainMinimum));
+  rightWidth.value = Math.max(220, Math.min(rightWidth.value, total - sidebarWidth.value - mainMinimum));
+}
+function resetPanelWidths() {
+  leftWidth.value = 320;
+  rightSplitUserAdjusted = false;
+  clampPanels();
+  applyPreviewChatSplit();
+}
 function applyPreviewChatSplit() {
+  clampPanels();
   if (rightSplitUserAdjusted || !showMainPanel.value) return;
   const el = contentRef.value;
   if (!el) return;
@@ -119,7 +165,7 @@ function applyPreviewChatSplit() {
   const available = total - sidebarWidth.value;
   if (available <= 0) return;
   // 预览:聊天 = 1:1
-  rightWidth.value = Math.max(220, Math.round(available / 2));
+  rightWidth.value = Math.max(220, Math.min(Math.round(available / 2), available - 280));
 }
 const dragState = ref<{
   side: 'left' | 'right';
@@ -150,6 +196,7 @@ function handleGlobalMouseMove(event: MouseEvent) {
     rightWidth.value = nextWidth;
     rightSplitUserAdjusted = true;
   }
+  clampPanels();
 }
 function handleMouseDown(side: 'left' | 'right', e: MouseEvent) {
   if (e.button !== 0) return;
@@ -176,9 +223,12 @@ function handleSplitterKeyDown(side: 'left' | 'right', event: KeyboardEvent) {
     rightWidth.value = Math.max(220, rightWidth.value + delta);
     rightSplitUserAdjusted = true;
   }
+  clampPanels();
 }
 function updateViewportLayout() {
   compactViewport.value = window.innerWidth < 980;
+  if (!compactViewport.value) compactFilesOpen.value = false;
+  void nextTick(applyPreviewChatSplit);
 }
 onMounted(() => {
   window.addEventListener('mousemove', handleGlobalMouseMove, true);
@@ -239,6 +289,12 @@ watch(
     <WelcomePage @open-settings="openSettings()" />
   </div>
   <div v-else class="cottage-content" ref="contentRef">
+    <nav v-if="compactViewport" class="compact-panel-tabs" :aria-label="t('layout.panelNavigation')">
+      <ElButton :type="compactPanel === 'chat' ? 'primary' : 'default'" @click="compactPanel = 'chat'">{{ t('layout.mobileChat') }}</ElButton>
+      <ElButton @click="openFiles">{{ t('files.browser') }}</ElButton>
+      <ElButton :disabled="!selectedPath && !explorerMode" :type="compactPanel === 'main' && mainView === 'preview' ? 'primary' : 'default'" @click="openMain('preview')">{{ t('layout.mobilePreview') }}</ElButton>
+      <ElButton v-if="hasPendingStagedReview" :type="compactPanel === 'main' && mainView === 'review' ? 'primary' : 'default'" @click="openReview">{{ t('staged.viewChanges') }}</ElButton>
+    </nav>
     <div
       :class="['cottage-sidebar', { 'cottage-sidebar-collapsed': collapsed || compactViewport }]"
       :style="{ width: `${sidebarWidth}px` }"
@@ -246,6 +302,7 @@ watch(
       <CollapsedSidebarRail
         v-if="collapsed || compactViewport"
         @open-settings="openSettings"
+        @expand-view="compactFilesOpen = compactViewport"
       />
       <template v-else>
         <div class="cottage-sidebar-header">
@@ -351,7 +408,7 @@ watch(
         </div>
       </template>
     </div>
-    <div v-if="showFocusedMain" class="cottage-main">
+    <div v-if="showMainPanel" v-show="!compactViewport || compactPanel === 'main'" ref="mainPanelRef" class="cottage-main" tabindex="-1">
       <div
         v-if="!collapsed && !compactViewport"
         class="splitter splitter-floating splitter-left"
@@ -359,8 +416,10 @@ watch(
         tabindex="0"
         aria-orientation="vertical"
         :aria-label="t('layout.resizeSidebar')"
+        :title="t('layout.resetPanels')"
         @mousedown="(e) => handleMouseDown('left', e)"
         @keydown="(e) => handleSplitterKeyDown('left', e)"
+        @dblclick="resetPanelWidths"
       />
       <div
         v-if="!compactViewport"
@@ -369,11 +428,13 @@ watch(
         tabindex="0"
         aria-orientation="vertical"
         :aria-label="t('layout.resizePanel')"
+        :title="t('layout.resetPanels')"
         @mousedown="(e) => handleMouseDown('right', e)"
         @keydown="(e) => handleSplitterKeyDown('right', e)"
+        @dblclick="resetPanelWidths"
       />
       <div class="cottage-main-body">
-        <StagedChangesPanel v-if="hasPendingStagedReview" :session-id="stagedSessionId" />
+        <StagedChangesPanel v-if="hasPendingStagedReview && mainView === 'review'" :session-id="stagedSessionId" />
         <FileExplorer v-else-if="explorerMode" />
         <Preview v-else />
       </div>
@@ -387,29 +448,36 @@ watch(
       tabindex="0"
       aria-orientation="vertical"
       :aria-label="t('layout.resizeSidebar')"
+      :title="t('layout.resetPanels')"
       @keydown="(e) => handleSplitterKeyDown('left', e)"
+      @dblclick="resetPanelWidths"
     />
     <div
       class="cottage-aside"
+      v-show="!compactViewport || compactPanel === 'chat'"
       :class="{ 'cottage-aside-expanded': !showMainPanel }"
       :style="showMainPanel && !compactViewport ? { width: `${rightWidth}px` } : undefined"
     >
-      <ChatPanel @open-settings="openSettings()" />
+      <ChatPanel @open-settings="openSettings()" @open-review="openReview" />
     </div>
     <NewEntryDialog />
   </div>
-  <Teleport to="body">
-    <div
-      v-if="props.showSettingsInPreview"
-      class="ai-settings-float-layer"
-      @click="closeSettings()"
-    >
-      <div class="ai-settings-float-panel" @click.stop>
-        <SettingsPanel
-          :initial-tab="settingsInitialTab"
-          @close="closeSettings()"
-        />
-      </div>
-    </div>
-  </Teleport>
+  <ElDrawer v-if="compactViewport && snapshot" v-model="compactFilesOpen" :title="t('files.browser')" direction="ltr" size="min(380px, 92vw)" append-to-body class="compact-files-drawer">
+    <FileBrowser @open-settings="openSettings" />
+  </ElDrawer>
+  <ElDialog
+    :model-value="props.showSettingsInPreview"
+    :title="t('settings.title')"
+    :show-close="false"
+    :close-on-click-modal="false"
+    width="min(1120px, calc(100vw - 32px))"
+    class="cottage-settings-dialog"
+    align-center
+    append-to-body
+    destroy-on-close
+    @update:model-value="(open) => { if (!open) closeSettings(); }"
+  >
+    <SettingsPanel :initial-tab="settingsInitialTab" @close="closeSettings()" />
+  </ElDialog>
+  <PreviewLeaveDialog />
 </template>

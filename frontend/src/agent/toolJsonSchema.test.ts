@@ -1,8 +1,26 @@
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import { toolWritePresentationInputSchema } from './officeWriteSchema';
 import { zodToToolJsonSchema } from './toolJsonSchema';
 
 describe('zodToToolJsonSchema', () => {
+  it('advertises closed root and nested objects to the model', () => {
+    const schema = zodToToolJsonSchema(
+      z.object({
+        path: z.string(),
+        options: z.object({ recursive: z.boolean().optional() }),
+      }),
+      { $refStrategy: 'none' },
+    );
+    const properties = schema.properties as Record<
+      string,
+      Record<string, unknown>
+    >;
+
+    expect(schema.additionalProperties).toBe(false);
+    expect(properties.options.additionalProperties).toBe(false);
+  });
+
   it('uses numeric exclusiveMinimum for positive numbers', () => {
     const schema = zodToToolJsonSchema(toolWritePresentationInputSchema, {
       $refStrategy: 'none',

@@ -66,6 +66,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const previewPresentationSlideHeight = ref(7.5);
   const previewPresentationSourceManifest = ref<PresentationSourceManifest | null>(null);
   const previewDirty = ref(false);
+  const previewLoading = ref(false);
+  const previewSaving = ref(false);
+  const previewLoadError = ref('');
+  const previewSaveError = ref('');
+  const previewLeaveRequest = shallowRef<{ path: string } | null>(null);
+  let previewRequestVersion = 0;
+  let pendingPreviewSave: Promise<void> | null = null;
+  let pendingPreviewLeave: Promise<boolean> | null = null;
+  let settlePreviewLeave: ((allowed: boolean) => void) | null = null;
   const loading = ref(false);
   const restoring = ref(true);
   /** 供懒加载文件树在结构变化后重建已缓存的节点。 */
@@ -195,7 +204,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   /** 清空当前预览状态 */
-  function clearPreview() {
+  function resetPreview() {
+    previewRequestVersion += 1;
+    previewLoading.value = false;
+    previewLoadError.value = '';
+    previewSaveError.value = '';
     setWorkspaceActiveFile(null);
     selectedPath.value = null;
     previewKind.value = null;
@@ -207,6 +220,51 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     setManagedPreviewUrl(null);
   }
 
+  async function confirmPreviewLeave(): Promise<boolean> {
+    if (pendingPreviewSave) {
+      try { await pendingPreviewSave; } catch { /* Keep the draft and ask below. */ }
+    }
+    if (!previewDirty.value) return true;
+    if (pendingPreviewLeave) return pendingPreviewLeave;
+    previewLeaveRequest.value = { path: selectedPath.value ?? '' };
+    pendingPreviewLeave = new Promise<boolean>((resolve) => {
+      settlePreviewLeave = resolve;
+    });
+    return pendingPreviewLeave;
+  }
+
+  async function resolvePreviewLeave(decision: 'save' | 'discard' | 'cancel') {
+    if (!settlePreviewLeave || previewSaving.value) return;
+    if (decision === 'save') {
+      try { await savePreview(); } catch { return; }
+      if (previewDirty.value) return;
+    } else if (decision === 'discard') {
+      previewContent.value = savedPreviewContentRef.value;
+      if (previewKind.value === 'html') htmlContentRef.value = savedPreviewContentRef.value;
+      previewDirty.value = false;
+      previewSaveError.value = '';
+    }
+    const settle = settlePreviewLeave;
+    settlePreviewLeave = null;
+    pendingPreviewLeave = null;
+    previewLeaveRequest.value = null;
+    settle(decision !== 'cancel');
+  }
+
+  async function clearPreview() {
+    const version = ++previewRequestVersion;
+    if (!(await confirmPreviewLeave()) || version !== previewRequestVersion) return;
+    resetPreview();
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('beforeunload', (event) => {
+      if (!previewDirty.value && !previewSaving.value) return;
+      event.preventDefault();
+      event.returnValue = '';
+    });
+  }
+
   /** 同步最近工作空间列表 */
   function syncRecentList() {
     recentWorkspaces.value = readRecentWorkspaces();
@@ -214,8 +272,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   /** 工作空间切换前的清理工作（终止 Worker、重置状态） */
   async function beforeWorkspaceChange(nextWorkspaceId: string) {
-    if (!workspace.isOpen) return;
-    if (activeWorkspaceId.value === nextWorkspaceId && snapshot.value) return;
+    if (!workspace.isOpen) return true;
+    if (activeWorkspaceId.value === nextWorkspaceId && snapshot.value) return false;
+    if (!(await confirmPreviewLeave())) return false;
+    // Invalidate reads before awaiting worker/Agent shutdown.
+    resetPreview();
 
     const { resetIndexWorker } = await import('../rag/indexer');
     resetIndexWorker();
@@ -235,8 +296,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const { useAgentStore } = await import('./agent');
     await useAgentStore().prepareWorkspaceSwitch();
     checkedPaths.value = [];
-    clearPreview();
     snapshot.value = null;
+    return true;
   }
 
   /** 工作空间激活后的收尾工作（刷新配置、启动后台任务） */
@@ -249,7 +310,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const next = await workspace.snapshot();
     snapshot.value = next;
     checkedPaths.value = [];
-    clearPreview();
+    resetPreview();
     // 启动后台全量预加载 Worker，把所有目录（含 deferred）的子节点填入全局缓存，
     // 之后展开任意目录都能命中缓存而无需 IO
     const rootHandle = workspace.rootHandle;
@@ -264,7 +325,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   /** 激活已存储的工作空间（从 IndexedDB 恢复） */
   async function activateStoredWorkspace(handle: FileSystemDirectoryHandle, workspaceId: string) {
-    await beforeWorkspaceChange(workspaceId);
+    if (!(await beforeWorkspaceChange(workspaceId))) return;
     await workspace.restoreDirectory(handle);
     touchRecentWorkspace(workspaceId);
     activeWorkspaceId.value = workspaceId;
@@ -276,7 +337,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     loading.value = true;
     try {
       const handle = await openVirtualDirectoryHandle();
-      await beforeWorkspaceChange(VIRTUAL_WORKSPACE_ID);
+      if (!(await beforeWorkspaceChange(VIRTUAL_WORKSPACE_ID))) return;
       await workspace.attachDirectory(handle);
       setLastWorkspaceId(VIRTUAL_WORKSPACE_ID);
       activeWorkspaceId.value = VIRTUAL_WORKSPACE_ID;
@@ -329,8 +390,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     loading.value = true;
     try {
       const handle = await workspace.pickDirectory();
+      if (!(await confirmPreviewLeave())) return;
       const id = await rememberWorkspace(handle);
-      await beforeWorkspaceChange(id);
+      if (!(await beforeWorkspaceChange(id))) return;
       await workspace.attachDirectory(handle);
       touchRecentWorkspace(id);
       activeWorkspaceId.value = id;
@@ -362,13 +424,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   /** 关闭当前工作空间 */
   async function closeWorkspace() {
     if (!workspace.isOpen && !snapshot.value) return;
-    await beforeWorkspaceChange('');
+    if (!(await beforeWorkspaceChange(''))) return false;
     workspace.close();
     activeWorkspaceId.value = null;
     activeWorkspaceKind.value = null;
     virtualWorkspaceUsageBytes.value = 0;
     snapshot.value = null;
     syncRecentList();
+    return true;
   }
 
   /** 从最近列表中移除指定工作空间 */
@@ -376,12 +439,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const isActive = activeWorkspaceId.value === id && workspace.isOpen;
     loading.value = true;
     try {
-      await forgetRecentWorkspace(id);
       if (isActive) {
-        await closeWorkspace();
-      } else {
-        syncRecentList();
+        if (!(await closeWorkspace())) return;
       }
+      await forgetRecentWorkspace(id);
+      syncRecentList();
     } finally {
       loading.value = false;
     }
@@ -430,7 +492,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const active = activeWorkspaceId.value === VIRTUAL_WORKSPACE_ID && workspace.isOpen;
     try {
       if (active) {
-        await beforeWorkspaceChange('');
+        if (!(await beforeWorkspaceChange(''))) return;
         workspace.close();
         snapshot.value = null;
       }
@@ -465,18 +527,30 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   /** 选择文件并加载预览 */
   async function selectFile(path: string) {
+    // Agent refreshes must not overwrite an editor draft or an in-flight save.
+    if (selectedPath.value === path && (previewDirty.value || previewSaving.value)) return true;
+    const leaveVersion = ++previewRequestVersion;
+    if (!(await confirmPreviewLeave()) || leaveVersion !== previewRequestVersion) return false;
+    resetPreview();
+    const version = previewRequestVersion;
+    const workspaceId = activeWorkspaceId.value;
+    const root = workspace.rootHandle;
     setWorkspaceActiveFile(path);
     selectedPath.value = path;
-    loading.value = true;
-    revokePreviewUrl();
-    previewObjectUrl.value = null;
-    clearOfficePreview();
-    previewDirty.value = false;
+    previewLoading.value = true;
     try {
       const preview = await workspace.readFileForPreview(path);
+      if (version !== previewRequestVersion || workspaceId !== activeWorkspaceId.value || root !== workspace.rootHandle) {
+        if ('objectUrl' in preview && preview.objectUrl) URL.revokeObjectURL(preview.objectUrl);
+        return false;
+      }
       applyFilePreview(preview);
+      return true;
+    } catch (error) {
+      if (version === previewRequestVersion) previewLoadError.value = formatWorkspaceFsError(error);
+      return false;
     } finally {
-      loading.value = false;
+      if (version === previewRequestVersion) previewLoading.value = false;
     }
   }
 
@@ -510,6 +584,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   /** 重命名文件或文件夹 */
   async function renameEntry(from: string, to: string) {
+    if (selectedPath.value && (selectedPath.value === from || selectedPath.value.startsWith(`${from}/`))) {
+      if (!(await confirmPreviewLeave())) return false;
+    }
     await workspace.rename(from, to);
     checkedPaths.value = checkedPaths.value.map((p) =>
       p === from ? to : p.startsWith(`${from}/`) ? p.replace(from, to) : p,
@@ -522,11 +599,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           : selectedPath.value!.replace(from, to);
       await selectFile(next);
     }
+    return true;
   }
 
   /** 删除指定的文件或文件夹列表 */
   async function deletePaths(paths: string[]) {
-    if (!paths.length) return;
+    if (!paths.length) return false;
+    if (selectedPath.value && paths.some((p) => selectedPath.value === p || selectedPath.value!.startsWith(`${p}/`))) {
+      if (!(await confirmPreviewLeave())) return false;
+    }
     await workspace.deletePaths(paths);
     checkedPaths.value = checkedPaths.value.filter((p) => !paths.includes(p));
     if (
@@ -535,9 +616,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         (p) => selectedPath.value === p || selectedPath.value!.startsWith(`${p}/`),
       )
     ) {
-      clearPreview();
+      resetPreview();
     }
     patchSnapshot({ type: 'remove', paths });
+    return true;
   }
 
   /** 压缩选中的文件/文件夹 */
@@ -558,6 +640,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   /** 更新预览草稿内容 */
   function updatePreviewDraft(content: string) {
+    if (!selectedPath.value || previewLoading.value || !isEditablePreview(previewKind.value)) return;
     previewContent.value = content;
     previewDirty.value = content !== savedPreviewContentRef.value;
     if (previewKind.value === 'html') {
@@ -567,11 +650,35 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   /** 保存预览内容到磁盘 */
   async function savePreview() {
-    if (!selectedPath.value || previewContent.value === null) return;
-    await workspace.writeFile(selectedPath.value, previewContent.value);
-    savedPreviewContentRef.value = previewContent.value;
-    previewDirty.value = false;
-    trackManualEdit(selectedPath.value);
+    if (pendingPreviewSave) return pendingPreviewSave;
+    if (!selectedPath.value || previewContent.value === null || previewLoading.value) return;
+    const path = selectedPath.value;
+    const content = previewContent.value;
+    const workspaceId = activeWorkspaceId.value;
+    const root = workspace.rootHandle;
+    previewSaving.value = true;
+    previewSaveError.value = '';
+    const operation = (async () => {
+      try {
+        await workspace.writeFile(path, content);
+        if (workspaceId !== activeWorkspaceId.value || root !== workspace.rootHandle) return;
+        if (selectedPath.value === path) {
+          savedPreviewContentRef.value = content;
+          previewDirty.value = previewContent.value !== content;
+        }
+        trackManualEdit(path);
+      } catch (error) {
+        if (workspaceId === activeWorkspaceId.value && selectedPath.value === path) {
+          previewSaveError.value = formatWorkspaceFsError(error);
+        }
+        throw error;
+      } finally {
+        previewSaving.value = false;
+        pendingPreviewSave = null;
+      }
+    })();
+    pendingPreviewSave = operation;
+    return operation;
   }
 
   /** 设置选中的文件路径列表 */
@@ -605,6 +712,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     previewPresentationSlideHeight,
     previewPresentationSourceManifest,
     previewDirty,
+    previewLoading,
+    previewSaving,
+    previewLoadError,
+    previewSaveError,
+    previewLeaveRequest,
+    resolvePreviewLeave,
+    confirmPreviewLeave,
     loading,
     restoring,
     treeVersion,

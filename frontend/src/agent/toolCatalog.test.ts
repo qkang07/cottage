@@ -29,6 +29,13 @@ describe('toolCatalog', () => {
     expect(optionalToolGroupsFromNames(legacy)).toContain('office');
   });
 
+  it('keeps the saved office group enabled without rewriting old tool lists', () => {
+    const legacy = OFFICE_TOOL_NAMES.filter(name => !['editWord', 'renderOfficeDocument', 'editPresentation'].includes(name));
+    const original = [...legacy];
+    expect(optionalToolGroupsFromNames(legacy)).toContain('office');
+    expect(legacy).toEqual(original);
+  });
+
   it('optionalToolNamesForGroups expands office pack to all tools', () => {
     expect(optionalToolNamesForGroups(['office'])).toEqual([
       ...OFFICE_TOOL_NAMES,

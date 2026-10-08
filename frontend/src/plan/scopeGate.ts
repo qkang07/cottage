@@ -143,6 +143,14 @@ const collectMutationPaths = (
     collectPathValues(args.outputPath, 'outputPath', out);
     return out;
   }
+  if (toolName === 'editWord') {
+    collectPathValues(args.outputPath, 'outputPath', out);
+    return out;
+  }
+  if (toolName === 'renderOfficeDocument') {
+    collectPathValues(args.outputDir, 'outputDir', out);
+    return out;
+  }
   if (toolName === 'batchGenerateOfficeDocs') {
     collectPathValues(args.outputDir, 'outputDir', out);
     return out;

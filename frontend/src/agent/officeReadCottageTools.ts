@@ -7,10 +7,15 @@ import {
 import { readPresentation, readWordDocument } from './officeDocuments';
 import { normalizeWordRange } from './officeRanges';
 import { wordRangeSchema } from './spreadsheetWriteSchema';
+import { inspectWord } from '../domains/office/wordOoxml';
 
 const toolReadWordInputSchema = z.object({
   path: z.string(),
   wordRange: wordRangeSchema.optional(),
+  includeStructure: z.boolean().optional().describe('读取模板部件、段落 ID、表格位置、分节/样式/编号与源文件哈希'),
+  structurePart: z.string().optional().describe('默认 word/document.xml；可读取 parts 中列出的页眉页脚等部件'),
+  structureStart: z.number().int().min(1).optional(),
+  structureLimit: z.number().int().min(1).max(500).optional(),
 });
 
 const toolReadPresentationInputSchema = z.object({
@@ -38,6 +43,12 @@ export const createOfficeReadCottageTools = (options: {
     'readWord',
     cottageTool(
       async (input) => {
+        if (input.includeStructure) {
+          const structure = await inspectWord(input.path, {
+            part: input.structurePart, start: input.structureStart, limit: input.structureLimit,
+          });
+          return { kind: 'word', path: input.path, structure };
+        }
         const data = await readWordDocument(input.path, {
           wordRange: input.wordRange
             ? normalizeWordRange(wordRangeSchema.parse(input.wordRange))
@@ -49,7 +60,7 @@ export const createOfficeReadCottageTools = (options: {
         name: 'readWord',
         description:
           '读取 Word 文档（docx）纯文本。返回 paragraphs 数组。' +
-          '可用 wordRange（startParagraph/endParagraph，1-based）只读段落。不支持写入。',
+          '可用 wordRange（startParagraph/endParagraph，1-based）只读段落。模板/原位编辑先 includeStructure=true 获取 sha256、paragraphId、表格与样式；结构分页用 structureStart/structureLimit 并检查 nextStart。正文之外按 structure.parts 读取页眉页脚。纯文本段落序号与结构 ID 不同。',
         schema: toolReadWordInputSchema,
       },
     ),

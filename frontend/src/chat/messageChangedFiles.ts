@@ -53,6 +53,8 @@ const RESULT_WRITE_TOOLS = new Set(
   [
     'applyPatch',
     'writeWord',
+    'editWord',
+    'renderOfficeDocument',
     'writePresentation',
     'editPresentation',
     'writeSpreadsheet',
@@ -155,7 +157,7 @@ const collectResultPaths = (
   }
   const rec = value as Record<string, unknown>;
   if (typeof rec.outputPath === 'string' && looksLikePath(rec.outputPath)) {
-    out.push({ path: rec.outputPath.trim(), created: true });
+    out.push({ path: rec.outputPath.trim(), created: rec.created !== false });
   }
   const savedTo = rec.savedTo;
   if (typeof savedTo === 'string') {
@@ -316,7 +318,7 @@ export const collectMessageChangedFiles = (
     for (const entry of entries) {
       const kind: ChangedFileKind = entry.deleted
         ? 'deleted'
-        : name === normalizeName('applyPatch')
+        : name === normalizeName('applyPatch') || name === normalizeName('editWord')
           ? entry.created
             ? 'created'
             : 'modified'

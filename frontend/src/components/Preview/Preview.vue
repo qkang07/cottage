@@ -13,6 +13,7 @@ import {
 import type { editor } from 'monaco-editor';
 import {
   ElButton,
+  ElAlert,
   ElButtonGroup,
   ElEmpty,
   ElImage,
@@ -83,12 +84,14 @@ const {
   previewPresentationSlideHeight,
   previewPresentationSourceManifest,
   previewDirty,
-  loading,
+  previewLoading,
+  previewSaving: saving,
+  previewLoadError,
+  previewSaveError,
 } = storeToRefs(workspaceStore);
 const { isDark } = storeToRefs(themeStore);
 const editorRef = shallowRef<editor.IStandaloneCodeEditor | null>(null);
 const selectableRootRef = ref<HTMLDivElement | null>(null);
-const saving = ref(false);
 const editableMode = ref<EditablePreviewMode>('preview');
 const contextMenuShow = ref(false);
 const contextMenuX = ref(0);
@@ -116,12 +119,20 @@ watch([selectedPath, previewKind], () => {
 });
 watch(
   selectedPath,
-  async (path) => {
+  async (path, _previous, onCleanup) => {
+    let stale = false;
+    onCleanup(() => { stale = true; });
+    fileStat.value = null;
     if (!path) {
       fileStat.value = null;
       return;
     }
-    fileStat.value = await workspace.statFile(path);
+    try {
+      const stat = await workspace.statFile(path);
+      if (!stale) fileStat.value = stat;
+    } catch {
+      if (!stale) fileStat.value = null;
+    }
   },
   { immediate: true },
 );
@@ -149,12 +160,9 @@ const addToChat = useAddPreviewToChat(
   getEditableTextAnchor,
 );
 const handleSave = async () => {
-  saving.value = true;
   try {
     await workspaceStore.savePreview();
-  } finally {
-    saving.value = false;
-  }
+  } catch { /* The store keeps the draft and exposes an inline retry. */ }
 };
 const renderIcon = (icon: typeof SaveOutline) => () =>
   h(NIcon, null, { default: () => h(icon) });
@@ -406,6 +414,9 @@ watch(
         {{ fileName }}{{ previewDirty ? t('preview.unsaved') : '' }}
       </NText>
       <NSpace :size="8" class="preview-header-actions">
+        <span v-if="editable" role="status" aria-live="polite" class="preview-save-status">
+          {{ saving ? t('preview.saving') : previewSaveError ? t('preview.saveFailed') : previewDirty ? t('preview.draftUnsaved') : t('preview.saved') }}
+        </span>
         <NText
           v-if="selectedPath"
           depth="3"
@@ -507,9 +518,16 @@ watch(
       </NSpace>
     </div>
     <div class="panel-body preview-body">
-      <div v-if="loading && selectedPath" class="centered">
+      <ElAlert v-if="previewSaveError" type="error" :closable="false" :title="t('preview.saveFailed')">
+        <p>{{ previewSaveError }}</p>
+        <ElButton size="small" :loading="saving" @click="handleSave">{{ t('preview.retrySave') }}</ElButton>
+      </ElAlert>
+      <div v-if="previewLoading && selectedPath" class="centered">
         <NSpin size="small" />
       </div>
+      <ElEmpty v-else-if="previewLoadError" :description="previewLoadError">
+        <ElButton @click="selectedPath && workspaceStore.selectFile(selectedPath)">{{ t('preview.retryLoad') }}</ElButton>
+      </ElEmpty>
       <div
         v-else-if="selectedPath"
         class="preview-context-menu-area"

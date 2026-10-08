@@ -29,8 +29,9 @@ const chartValues = (element: PresentationSlidePreview['elements'][number]) =>
   element.chart?.series[0]?.values ?? [];
 const chartMax = (element: PresentationSlidePreview['elements'][number]) =>
   Math.max(1, ...chartValues(element).map((value) => Math.abs(value)));
-const selectElement = (elementId: string, text?: string) => {
+const selectElement = (event: MouseEvent, elementId: string, text?: string) => {
   if (!props.interactive) return;
+  event.stopPropagation();
   emit('selectElement', elementId, text);
 };
 </script>
@@ -53,7 +54,7 @@ const selectElement = (elementId: string, text?: string) => {
         'is-selected': selectedElementId === element.id,
       }"
       :data-element-id="element.id"
-      @click.stop="selectElement(element.id, element.texts.join('\n'))"
+      @click="selectElement($event, element.id, element.texts.join('\n'))"
     >
       <image
         v-if="element.type === 'image' && element.imageDataUrl"

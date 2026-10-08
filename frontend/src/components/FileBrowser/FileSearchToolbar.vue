@@ -55,12 +55,22 @@ const placeholder = computed(() => {
   return '搜索文件内容…';
 });
 
+const initialPreset = FILE_TYPE_PRESETS.find((item) => item.key === fileTypePreset.value);
+const initialPattern = initialPreset ? `**/*.{${initialPreset.extensions.join(',')}}` : null;
+let generatedIncludePattern = includePattern.value === initialPattern ? initialPattern : null;
+let previousIncludePattern = '';
 function applyFileTypePreset(key: string) {
   const preset = FILE_TYPE_PRESETS.find((item) => item.key === key);
   if (!preset) {
+    if (includePattern.value === generatedIncludePattern) {
+      includePattern.value = previousIncludePattern;
+    }
+    generatedIncludePattern = null;
     return;
   }
-  includePattern.value = `**/*.{${preset.extensions.join(',')}}`;
+  if (includePattern.value !== generatedIncludePattern) previousIncludePattern = includePattern.value;
+  generatedIncludePattern = `**/*.{${preset.extensions.join(',')}}`;
+  includePattern.value = generatedIncludePattern;
 }
 </script>
 

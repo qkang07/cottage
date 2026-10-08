@@ -1,4 +1,5 @@
 import { createOfficeReadCottageTools } from '../../../agent/officeReadCottageTools';
+import { createOfficeDocumentCottageTools } from '../../../agent/officeDocumentCottageTools';
 import { createOfficeWriteCottageTools } from '../../../agent/officeWriteCottageTools';
 import { createSpreadsheetCottageTools } from '../../../agent/spreadsheetCottageTools';
 import { OFFICE_TOOL_NAMES } from '../../../agent/toolCatalog';
@@ -13,7 +14,7 @@ const OFFICE_PROMPT = `【办公文档能力包已启用】
 - PPT V3 的 HTML 是 writePresentation 内部布局与验收输入，最终仍输出原生 pptx；不要把临时 HTML 当成并行交付物。普通网页/HTML 文档才用基础文件工具。
 - 切记：xlsx/csv 不要用 readFile 读乱码；docx/pptx 不要用 writeFile 覆盖二进制；纯文本/HTML 才用文件工具。
 
-## 文档审美总原则（Word 与 PPT 通用）
+## PPT 设计原则（已有 Word 模板以原文件为准）
 1. 先定设计令牌（design tokens）并全局保持一致：主字体、背景/表面/文字色、中性灰阶、间距单位；可预先选 2~3 个章节强调色并赋予固定语义，但切忌逐页随机换色换字体。
 2. 选定一套风格预设并贯穿全篇：
    - minimal-light：字体 Noto Sans SC；正文 #0F172A；强调 #2563EB。
@@ -43,22 +44,36 @@ const OFFICE_PROMPT = `【办公文档能力包已启用】
 - 修改既有 PPT 时先 readPresentation(includeElements=true)，再用 editPresentation 精确操作。writePresentation 输入里的 id/name 不是后续编辑所需的 OOXML elementId；写入后若要精修，必须重新读取并使用返回的 elementId。支持新增/更新/删除常用元素、替换图片、更新等尺寸表格和等系列数图表、修改已有备注页，以及增删复制重排幻灯片。新增图表/超链接请用 writePresentation；SmartArt、媒体、OLE、动画等只读对象不得强行修改。
 - 图表与装饰应服务于结论：不要使用无关图标；整套演示中图表类型保持克制（通常不超过两类）；投影阅读优先，保证层级、对比度与留白。
 - 写入后检查 warnings；若是内容元素的越界、溢出、重叠或低对比，先修订一轮。装饰性低对比必须通过 decorative=true 明示，不要把真实内容伪装成装饰来压掉告警。若覆盖当前打开文件时报告状态已变化或被锁定，不要反复提交同一大对象；改写同目录的新版本文件并说明原因。
+- **PPT 正式交付流程**：writePresentation（V2/V3）、editPresentation、旧 patch、PPT 模板和批量输出都会返回 visualReview=required / review.args。先处理结构 warnings，再调用 renderOfficeDocument；draftOnly=true 尚无最终 PPTX，只能检查设计稿。
+- 渲染 PPT 时检查 presentationReview.blockers。浏览器 WASM 转换器包含隐藏幻灯片且不导出备注页，使 PDF 页与 PPT 页一一对应；页数不符、转换器未确认模式或源文件已变更时 mappingValid=false，不能使用图片猜测 slideIndex。
+- 对每个 presentationReview.slides[].imagePath 调用 viewImage，检查文字换行/缺字、遮挡、表格图表标签、图片裁切、对齐与留白。元素坐标单位为英寸，图片坐标是像素；不要混用。元素列表截断时必须 readPresentation(slideIndex, includeElements=true) 获取完整信息。
+- 找到问题后先 readPresentation 获取当前 elementId，再 editPresentation 局部调整，避免整篇重建。任何编辑都会使旧图失效，需重新渲染和看图；旧 patch 同样同步 V3 源稿状态，stale 源稿不能继续覆盖当前 PPTX。
+- nextRender 非空时按其参数继续剩余页。跨批次 sourceSha256 必须一致，否则从第一页重新检查；不要只看首屏或把旧 PDF 的页图混入最新 PPT 检查。批量输出须逐份完成同一流程。
+- 缺少 WASM 资源/跨源隔离/看图能力时保留已生成 PPTX，说明尚未完成视觉验收；不要用 HTML/SVG 预览替代后宣称通过。图片仅验证静态版式，动画、视频、交互和放映时序在目标 PowerPoint 环境复核。
 - 写入示例：{ "version":2, "slides": [ {"layout":"cover","title":"...","subtitle":"..."}, {"layout":"chapter-number","chapterNumber":"01","kicker":"MARKET","title":"增长机会"}, {"layout":"spotlight","title":"核心指标已显著改善","items":[{"value":"42%","label":"转化提升","text":"来自主路径优化"},{"value":"18%","label":"成本下降"},{"value":"3 周","label":"交付周期"}]}, {"layout":"process","title":"三步完成迁移","items":[{"title":"诊断"},{"title":"改造"},{"title":"上线"}],"takeaway":"结果：风险可控且可分批交付"} ], "theme":{"name":"consulting-clean"} }
 - V3 示例：{ "version":3, "pipeline":"html-layout", "sharedCss":".hero{display:flex;gap:48px}", "slides":[{"id":"slide-1","html":"<section data-ppt-slide='slide-1'><h1 data-ppt-element='title' data-ppt-type='text' data-ppt-text-layout='frozen-lines'>标题</h1></section>"},{"id":"slide-2","module":"metrics","title":"关键结果","items":[{"value":"42%","label":"转化提升"},{"value":"18%","label":"成本下降"}]}] }
 
 ## Word（.docx，用 writeWord）
-- **正式文档必须用 content.blocks + content.theme**，禁止只塞长 paragraphs 当交付件。
+- 先区分新建、局部编辑与模板套用。用户的格式要求优先；参考模板是版式依据，不套通用主题、不覆盖原模板。内容来源只取用户指定章节，建立来源到目标章节的映射，不捏造缺失字段。
+- 新文档用 content.blocks；标题用 title（原生 Title 样式），正文使用清楚的段落、真实标题层级。默认 Letter 纵向、黑色标题。正式文档的视觉质量来自字体、留白和层级，避免装饰线、卡片和把长篇叙述塞入表格。
 - blocks 类型：
   - heading：{ type:"heading", level:1|2|3, text }
-  - paragraph：{ type:"paragraph", text, bold? }
+  - title：{ type:"title", text }；pageBreak：{ type:"pageBreak" }
+  - paragraph：{ type:"paragraph", text, bold?, keepNext?, keepLines?, pageBreakBefore? }
   - bullet / numbered：{ type:"bullet"|"numbered", items: string[] }
-  - table：{ type:"table", headers?: string[], rows: string[][] }
+  - table：{ type:"table", headers?: string[], rows: string[][], columnWidths?: number[] }（列宽权重，如 [1,3,2]；表头自动跨页重复）
   - image：{ type:"image", path:"工作区相对路径", width?, height?, alt? }
   - columns：{ type:"columns", count:2|3, children:[文本类块...] }（多栏）
 - theme.name：minimal-light / dark-tech / consulting-clean（默认 minimal-light，字体 Noto Sans SC）。
+- content.page：{ size:"letter"|"a4", landscape?:boolean }，有用户纸张要求时显式指定。
 - 可选 header：{ text } 或 { left, right }；footer：{ text?, pageNumber? }（默认显示页码）。
-- patch 仍用 paragraphs + wordRange；保留样式时优先整篇 replace。
-- 批量与模板：固定版式用 renderOfficeTemplate / batchGenerateOfficeDocs。
+- 既有 DOCX 先 readWord(includeStructure=true)：读取 sha256、分节、样式、编号、表格与段落 ID；用 structureStart 读完 nextStart，按 parts 继续检查页眉页脚。结构中的 ID 与普通 paragraphs 序号不同，不要混用。
+- 模板任务先将模板渲染并逐页查看，再用 writeFile 在工作区的 QA 目录记录 artifact.md：模板路径和哈希、页面/字体/表格规则、内容槽位与稳定 ID、保留项、来源章节、允许的变动和验收标准。参考文件始终保留。
+- 用 editWord(path=模板, outputPath=新文件, expectedSha256=读取的哈希, operations=...) 修改副本；支持 replaceText（可带唯一 search）、insertParagraphAfter（继承正文段落格式）、setParagraphLayout。正文、表格单元格和页眉页脚均用 readWord 返回的 paragraphId 定位。每次修改后重新读取；不要猜 ID 或用 writeWord replace 重建模板。
+- patch 使用 paragraphs + wordRange；只有能无歧义映射到原文段落时才执行并保留其他内容。遇到拒绝应改用结构 ID，不能以整篇 replace 绕过。
+- 删除无用普通正文段落可用 removeParagraph；含分节、书签、批注、表格或复杂对象的段落不得删除。字段缓存可能未刷新，须在 Word 中更新目录/引用；不要声称 LibreOffice 的 PDF 输出已更新最终 DOCX 的域。
+- 域、修订、公式、复杂控件、嵌入对象等保留；当前 editWord 不提供这些对象的修改、批注/修订作者、表格增删行或任意章节重排。若任务依赖这些操作，应说明具体限制，不能宣称完整保真。LibreOffice 仅对副本导出 PDF，不用它另存 DOCX 刷新域。
+- {{变量}} 模板可用 renderOfficeTemplate / batchGenerateOfficeDocs，输出新文件；同样需要渲染验收。
 - 写入示例：{ "theme": {"name":"consulting-clean"}, "header": {"text":"周报"}, "footer": {"pageNumber":true}, "blocks": [ {"type":"heading","level":1,"text":"本周进展"}, {"type":"bullet","items":["完成 A","推进 B"]}, {"type":"table","headers":["项","状态"],"rows":[["A","完成"]]} ] }
 
 ## Excel（.xlsx，用 writeSpreadsheet）
@@ -67,16 +82,20 @@ const OFFICE_PROMPT = `【办公文档能力包已启用】
 - 局部修改用 patch，不要 replace 整表。
 
 ## 交付前自检
+- Word/PPT/模板必须执行 renderOfficeDocument(path, outputDir)：Office 文件在浏览器内通过 LibreOffice WASM 转为 PDF，再由 PDF.js 生成 page-N.png。首次按需加载运行时；文档字节不上传，不需要 Cottage Service 或本机安装 LibreOffice。
+- 用 viewImage 逐页查看返回的 PNG，检查缺字、裁切、重叠、标题落页末、表格跨页、页眉页脚和异常留白；模板需对照原模板。修订后重新渲染并检查，不复用旧图。nextRender 非空时按其参数继续剩余页，不能只检查第一页。
+- visualReview=pending/required 表示尚需视觉检查，生成成功或 XML 回读不等于验收。WASM 资源不可用、页面未开启跨源隔离、模型不支持看图时，明确说明未完成的检查并交由人工确认，不静默切换渲染引擎。
+- PNG、QA PDF 和 artifact.md 是检查材料，最终只链接用户要求的文件，除非用户要求同时交付中间文件。
 - PPT：一页一观点？内容页标题是否传达结论？要点是否精简、适合投影阅读？
 - 字体、背景、间距与图表风格是否全篇一致？章节强调色是否有固定语义？连续页面是否重复同一骨架？
-- Word 是否用了 blocks + theme？表格是否有表头样式？
+- Word 内容是否完整且有依据？模板保留项是否未改变？每页视觉检查是否完成？
 若任一不达标，先自行修订一轮再交付；复核仍不通过时，说明限制与未满足项。`;
 
 export const OFFICE_PACK: BuiltinCapabilityPack = {
   id: 'builtin.office',
   name: '办公文档',
   domain: 'office',
-  description: '读写 Excel / Word / PPT 与模板渲染，处理表格与文档类任务。',
+  description: '读写 Excel / Word / PPT，保留格式编辑 Word 模板，并通过 LibreOffice 生成分页图片供检查。',
   groupId: 'office',
   toolNames: OFFICE_TOOL_NAMES,
   capabilityIds: [
@@ -107,6 +126,7 @@ export const OFFICE_PACK: BuiltinCapabilityPack = {
     '配色',
   ],
   createTools: (ctx) => [
+    ...createOfficeDocumentCottageTools({ onMutate: ctx.onWorkspaceMutate }),
     ...createSpreadsheetCottageTools({
       enabledTools: OFFICE_TOOL_NAMES,
       onMutate: ctx.onWorkspaceMutate,

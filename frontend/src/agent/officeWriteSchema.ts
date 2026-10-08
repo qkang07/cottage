@@ -214,11 +214,15 @@ export const presentationSlideSchema = z.object({
  */
 const wordBlockSchema = z.object({
   type: z
-    .enum(['heading', 'paragraph', 'bullet', 'numbered', 'table', 'image', 'columns'])
+    .enum(['title', 'heading', 'paragraph', 'bullet', 'numbered', 'table', 'image', 'columns', 'pageBreak'])
     .describe('块类型'),
   level: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional().describe('heading 级别'),
   text: z.string().optional().describe('heading / paragraph 文本'),
   bold: z.boolean().optional().describe('paragraph 整段加粗'),
+  keepNext: z.boolean().optional().describe('paragraph 与下一段保持同页'),
+  keepLines: z.boolean().optional().describe('paragraph 段内不分页'),
+  pageBreakBefore: z.boolean().optional().describe('paragraph 段前分页'),
+  columnWidths: z.array(z.number().positive()).optional().describe('table 各列宽度权重，数量必须等于列数'),
   items: z.array(z.string()).optional().describe('bullet / numbered 条目'),
   headers: z.array(z.string()).optional().describe('table 表头'),
   rows: z.array(z.array(z.string())).optional().describe('table 数据行'),
@@ -259,6 +263,7 @@ const writeContentSchema = z.union([
       .describe('Word/PPT 全局主题'),
     header: wordHeaderSchema.optional().describe('Word 页眉'),
     footer: wordFooterSchema.optional().describe('Word 页脚'),
+    page: z.object({ size: z.enum(['letter', 'a4']).optional(), landscape: z.boolean().optional() }).optional().describe('Word 纸张；默认 Letter 纵向'),
     presentationHeader: z.string().optional().describe('PPT 页眉文字'),
     presentationFooter: z.string().optional().describe('PPT 页脚文字'),
     slides: z.array(presentationSlideSchema).max(100).optional(),

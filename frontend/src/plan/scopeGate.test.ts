@@ -96,6 +96,17 @@ describe('plan/scopeGate', () => {
     ).toBe(false);
   });
 
+  it('checks Word copy and render output scope instead of the read-only source', () => {
+    for (const [toolName, output] of [
+      ['editWord', { outputPath: 'frontend/src/result.docx' }],
+      ['renderOfficeDocument', { outputDir: 'frontend/src/qa' }],
+    ] as const) {
+      expect(create().check({ toolName, args: { path: 'reference/source.docx', ...output }, source: 'agent' }).allowed).toBe(true);
+      const outside = toolName === 'editWord' ? { outputPath: 'private/result.docx' } : { outputDir: 'private/qa' };
+      expect(create().check({ toolName, args: { path: 'frontend/src/source.docx', ...outside }, source: 'agent' }).allowed).toBe(false);
+    }
+  });
+
   it('records every executed external call even without a workspace mutation report', async () => {
     const onExternalCall = vi.fn();
     const onMutation = vi.fn();

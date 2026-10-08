@@ -192,7 +192,7 @@ watch(requestExpandView, (view) => {
   }
   sidebarView.value = view;
   sidebarStore.clearExpandView();
-});
+}, { immediate: true });
 watch(
   () => snapshot.value?.rootName ?? null,
   (rootName) => {
@@ -316,7 +316,7 @@ watch(historyAvailable, (available) => {
 async function openCurrentFileHistory() {
   const target = contextMenu.value?.isLeaf ? contextMenu.value.path : selectedPath.value;
   closeContextMenu();
-  if (target && target !== selectedPath.value) await workspaceStore.selectFile(target);
+  if (target && target !== selectedPath.value && !(await workspaceStore.selectFile(target))) return;
   drawerContent.value = 'history';
 }
 function resolveSingleTarget(): string | null {
@@ -425,7 +425,7 @@ function handlePromptOk() {
         return;
       }
       void runAction(async () => {
-        await workspaceStore.renameEntry(from, to);
+        if (!(await workspaceStore.renameEntry(from, to))) return;
         message.success(t('files.renamed'));
       });
       break;
@@ -458,7 +458,7 @@ function confirmDelete() {
 }
 async function executeDelete() {
   await runAction(async () => {
-    await workspaceStore.deletePaths(operationTargets.value);
+    if (!(await workspaceStore.deletePaths(operationTargets.value))) return;
     message.success(t('files.deleted'));
   });
   showDeleteConfirm.value = false;
@@ -750,7 +750,7 @@ async function executeMove() {
   }
   moveActing.value = true;
   try {
-    await workspaceStore.renameEntry(from, to);
+    if (!(await workspaceStore.renameEntry(from, to))) return;
     message.success(t('files.moved'));
   } catch (error) {
     message.error(
@@ -839,10 +839,17 @@ async function executeResetChanges() {
   resettingChanges.value = true;
   try {
     if (resetTargetPath.value) {
-      await aiChangedStore.resetOne(resetTargetPath.value);
+      if (!(await aiChangedStore.resetOne(resetTargetPath.value))) {
+        resetTargetPath.value = undefined;
+        return;
+      }
       message.success(t('files.resetFileSuccess'));
     } else {
-      const { failed } = await aiChangedStore.resetAll();
+      const { failed, cancelled } = await aiChangedStore.resetAll();
+      if (cancelled) {
+        resetTargetPath.value = undefined;
+        return;
+      }
       if (failed.length) {
         message.warning(t('files.resetSomeFailed', { n: failed.length }));
       } else {

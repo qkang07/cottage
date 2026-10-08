@@ -116,7 +116,7 @@ export const useAiChangedFilesStore = defineStore('aiChangedFiles', () => {
     path: string,
     mode: 'current' | 'changes' | 'before' = 'current',
   ): Promise<void> {
-    await workspaceStore.selectFile(path);
+    if (!(await workspaceStore.selectFile(path))) return;
     reviewRequest.value = { path, mode, nonce: Date.now() };
   }
 
@@ -163,7 +163,7 @@ export const useAiChangedFilesStore = defineStore('aiChangedFiles', () => {
   }
 
   /** 恢复本地文件历史中的改动前内容；新建文件则删除。 */
-  async function resetOne(path: string): Promise<void> {
+  async function resetOne(path: string): Promise<boolean> {
     const file = changed.value.find((item) => item.path === path);
     if (!file) throw new Error('未找到该文件的 AI 改动记录');
 
@@ -172,14 +172,15 @@ export const useAiChangedFilesStore = defineStore('aiChangedFiles', () => {
     if (pending?.store.get(path)) {
       discardPendingStagedEntry(path, scopeId.value);
       markHandled(file);
-      return;
+      return true;
     }
 
     if (!file.reset) throw new Error('该文件缺少可恢复的改动前基线');
+    if (workspaceStore.selectedPath === path && !(await workspaceStore.confirmPreviewLeave())) return false;
 
     if (file.reset.kind === 'delete') {
       if ((await workspace.getEntryKind(path)) !== null) {
-        await workspaceStore.deletePaths([path]);
+        if (!(await workspaceStore.deletePaths([path]))) return false;
       }
     } else if (file.reset.kind === 'restoreText') {
       await workspace.writeFile(path, file.reset.content);
@@ -196,18 +197,19 @@ export const useAiChangedFilesStore = defineStore('aiChangedFiles', () => {
     }
     await removeAiChangeRecord(file.path);
     markHandled(file);
+    return true;
   }
 
-  async function resetAll(): Promise<{ failed: string[] }> {
+  async function resetAll(): Promise<{ failed: string[]; cancelled: boolean }> {
     const failed: string[] = [];
     for (const file of [...changed.value]) {
       try {
-        await resetOne(file.path);
+        if (!(await resetOne(file.path))) return { failed, cancelled: true };
       } catch {
         failed.push(file.path);
       }
     }
-    return { failed };
+    return { failed, cancelled: false };
   }
 
   void refreshFromWorkspace();

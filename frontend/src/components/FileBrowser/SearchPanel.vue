@@ -39,8 +39,18 @@ let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 watch(query, (value) => {
   if (debounceTimer) clearTimeout(debounceTimer);
+  abortController?.abort();
+  searching.value = false;
+  progress.value = null;
+  groups.value = [];
+  summary.value = null;
+  if (!value.trim()) {
+    debouncedQuery.value = '';
+    return;
+  }
   debounceTimer = setTimeout(() => {
-    debouncedQuery.value = value.trim();
+    if (debouncedQuery.value === value.trim()) void runSearch();
+    else debouncedQuery.value = value.trim();
   }, 300);
 });
 
@@ -51,12 +61,14 @@ onMounted(() => {
 });
 
 async function runSearch() {
+  abortController?.abort();
+  searching.value = false;
+  progress.value = null;
   if (!snapshot.value || !debouncedQuery.value) {
     groups.value = [];
     summary.value = null;
     return;
   }
-  abortController?.abort();
   const controller = new AbortController();
   abortController = controller;
   searching.value = true;
@@ -80,7 +92,7 @@ async function runSearch() {
       ...filters,
       signal: controller.signal,
       onProgress: (scanned, total) => {
-        progress.value = { scanned, total };
+        if (!controller.signal.aborted) progress.value = { scanned, total };
       },
     });
     if (controller.signal.aborted) return;
@@ -104,6 +116,7 @@ watch(
     isRegex,
     includePattern,
     excludePattern,
+    fileTypePreset,
     minSizeInput,
     maxSizeInput,
     mode,
@@ -114,13 +127,20 @@ watch(
   },
 );
 
+function submitSearch() {
+  if (debounceTimer) clearTimeout(debounceTimer);
+  const nextQuery = query.value.trim();
+  if (debouncedQuery.value !== nextQuery) debouncedQuery.value = nextQuery;
+  else void runSearch();
+}
+
 onUnmounted(() => {
   abortController?.abort();
   if (debounceTimer) clearTimeout(debounceTimer);
 });
 
-function openAtLine(path: string, line: number) {
-  void workspaceStore.selectFile(path);
+async function openAtLine(path: string, line: number) {
+  if (!(await workspaceStore.selectFile(path))) return;
   window.setTimeout(() => {
     window.dispatchEvent(
       new CustomEvent('cottage:goto-line', { detail: { path, line } }),
@@ -158,7 +178,7 @@ const statusText = computed(() => {
         v-model:min-size-input="minSizeInput"
         v-model:max-size-input="maxSizeInput"
         :searching="searching"
-        @search="runSearch()"
+        @search="submitSearch"
       />
     </div>
     <div class="search-panel-status">

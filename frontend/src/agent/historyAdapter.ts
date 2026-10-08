@@ -52,10 +52,48 @@ export const toolImagesNoteText = (
 
 export const storedToRuntime = (
   messages: readonly StoredMessage[],
-): CottageModelMessage[] =>
-  messages.flatMap((msg): CottageModelMessage[] => {
+): CottageModelMessage[] => {
+  const result: CottageModelMessage[] = [];
+  let pendingToolImageNotes: string[] = [];
+  let pendingToolImages: ChatAttachment[] = [];
+
+  const flushToolImages = () => {
+    if (pendingToolImages.length) {
+      result.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: pendingToolImageNotes.join('\n\n') },
+          ...imagePartsOf(pendingToolImages),
+        ],
+      });
+    }
+    pendingToolImageNotes = [];
+    pendingToolImages = [];
+  };
+
+  for (const msg of messages) {
+    if (msg.role === 'tool') {
+      result.push({
+        role: 'tool',
+        content: msg.content,
+        toolCallId: msg.toolCallId ?? '',
+        name: msg.name,
+        isError: Boolean(msg.error),
+      });
+      // 同一轮可能有多个工具调用。先连续写入所有 tool result，
+      // 再注入图片 user message，避免 AI SDK 在还有未完成调用时遇到 user 消息。
+      const sendable = sendableAttachments(msg.attachments);
+      if (sendable.length) {
+        pendingToolImageNotes.push(toolImagesNoteText(msg.name, sendable));
+        pendingToolImages.push(...sendable);
+      }
+      continue;
+    }
+
+    flushToolImages();
     if (msg.role === 'system') {
-      return [{ role: 'system', content: msg.content }];
+      result.push({ role: 'system', content: msg.content });
+      continue;
     }
     if (msg.role === 'user') {
       // 多模态消息：包含图片附件时构建多内容格式，text part 附带附件路径注记
@@ -64,59 +102,34 @@ export const storedToRuntime = (
         const text = [msg.content, attachmentNoteText(sendable)]
           .filter(Boolean)
           .join('\n');
-        return [
-          {
-            role: 'user',
-            content: [
-              ...(text ? [{ type: 'text' as const, text }] : []),
-              ...imagePartsOf(sendable),
-            ],
-          },
-        ];
+        result.push({
+          role: 'user',
+          content: [
+            ...(text ? [{ type: 'text' as const, text }] : []),
+            ...imagePartsOf(sendable),
+          ],
+        });
+        continue;
       }
-      return [{ role: 'user', content: msg.content }];
-    }
-    if (msg.role === 'tool') {
-      const toolMsg: CottageModelMessage = {
-        role: 'tool',
-        content: msg.content,
-        toolCallId: msg.toolCallId ?? '',
-        name: msg.name,
-        isError: Boolean(msg.error),
-      };
-      // OpenAI 协议 tool 消息不支持图片：紧跟一条 synthetic user message 携带图片
-      const sendable = sendableAttachments(msg.attachments);
-      if (sendable.length) {
-        return [
-          toolMsg,
-          {
-            role: 'user',
-            content: [
-              {
-                type: 'text' as const,
-                text: toolImagesNoteText(msg.name, sendable),
-              },
-              ...imagePartsOf(sendable),
-            ],
-          },
-        ];
-      }
-      return [toolMsg];
+      result.push({ role: 'user', content: msg.content });
+      continue;
     }
     const toolCalls = msg.toolCalls?.map((call) => ({
       id: call.id,
       name: call.name,
       args: call.args,
     }));
-    return [
-      {
-        role: 'assistant',
-        content: msg.content,
-        toolCalls,
-        reasoningContent: msg.reasoningContent,
-      },
-    ];
-  });
+    result.push({
+      role: 'assistant',
+      content: msg.content,
+      toolCalls,
+      reasoningContent: msg.reasoningContent,
+    });
+  }
+
+  flushToolImages();
+  return result;
+};
 
 /**
  * 发送 LLM 前的附件 hydrate：路径态附件异步解析回 data URL；

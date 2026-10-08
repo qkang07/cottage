@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CottageTool } from '@/agent/runtime/tool';
+import { z } from 'zod';
+import { cottageTool, type CottageTool } from '@/agent/runtime/tool';
 
 // 以桩实现接管策略评估：deny / confirm / allow 三分支均可测
 vi.mock('../platform/policy/policyEngine', () => ({
@@ -214,6 +215,38 @@ describe('createUnifiedToolExecutor', () => {
     }
     expect(invoke).toHaveBeenCalledTimes(6);
     expect(policyGate).not.toHaveBeenCalled();
+  });
+
+  it('参数校验在策略审批和工具执行前失败，并返回可操作说明', async () => {
+    const func = vi.fn(async () => ({ ok: true }));
+    const tool = cottageTool(func, {
+      name: 'readFile',
+      description: 'read',
+      schema: z.object({ path: z.string() }),
+    });
+    const policyGate = vi.fn(async () => ({ allowed: true }));
+    const { detector, record } = makeDetector();
+    const executor = createUnifiedToolExecutor({
+      getTool: () => tool,
+      getPolicyGate: () => policyGate,
+      getDoomLoopDetector: () => detector,
+    });
+
+    const outcome = await executor.invoke({
+      toolName: 'readFile',
+      args: { file_path: 'README.md' },
+      source: 'agent',
+    });
+
+    expect(outcome.status).toBe('error');
+    expect(outcome.resultText).toContain('path：缺少必填参数');
+    expect(outcome.resultText).toContain('schema 未声明的参数 "file_path"');
+    expect(outcome.resultText).toContain('不要原样重试');
+    expect(policyGate).not.toHaveBeenCalled();
+    expect(func).not.toHaveBeenCalled();
+    expect(record).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'readFile', status: 'error' }),
+    );
   });
 
   it('script 来源 record-only：执行结果写入共享 doom detector', async () => {

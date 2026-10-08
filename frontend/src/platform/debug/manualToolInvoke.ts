@@ -1,5 +1,5 @@
-import type { ZodTypeAny } from 'zod';
 import type { CottageAgent } from '../../agent/CottageAgent';
+import { validateCottageToolInput } from '../../agent/runtime/tool';
 import type {
   ToolCatalogEntry,
   ToolInvocationOutcome,
@@ -8,7 +8,7 @@ import type {
 /**
  * DebugPanel「工具调用」tab 的底层入口：
  * 枚举可手工调用的工具（已挂载 + 延后目录 + MCP），并以 manual 来源走统一执行器。
- * 设计文档：docs/tool-invocation-design.md（阶段 2）
+ * 设计文档：thoughts/tool-invocation-design.md（阶段 2）
  */
 
 /** 手工调用失败阶段：UI 据此做行内错误提示 */
@@ -58,13 +58,12 @@ export const invokeManually = async (
 
   const entry = executor.listTools().find((item) => item.name === toolName);
   if (entry?.schema) {
-    const parsed = (entry.schema as ZodTypeAny).safeParse(args);
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      const path = issue?.path?.length ? issue.path.join('.') : '(根)';
+    try {
+      validateCottageToolInput(toolName, entry.schema, args);
+    } catch (error) {
       throw new ManualToolInvokeError(
         'schema',
-        `参数不符合工具 schema（${path}：${issue?.message ?? '未知错误'}）`,
+        error instanceof Error ? error.message : String(error),
       );
     }
   }

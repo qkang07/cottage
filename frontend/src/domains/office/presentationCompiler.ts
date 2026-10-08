@@ -18,6 +18,7 @@ import {
   validatePresentationPackage,
 } from './presentationOoxml';
 import { renderPresentationSceneBytes } from './presentationRenderer';
+import { presentationReviewRequired, type PresentationReviewRequired } from './presentationReview';
 
 export type PresentationRoundtripSummary = {
   expectedSlides: number;
@@ -38,6 +39,8 @@ export type PresentationV3WriteResult = {
   degradedElements: string[];
   roundtripSummary?: PresentationRoundtripSummary;
   sourceManifestStatus: 'draft' | 'synced';
+  visualReview: 'required' | 'not-applicable';
+  review?: PresentationReviewRequired['review'];
 };
 
 const resolveDraftSource = async (input: PresentationDeckSpecV3): Promise<PresentationDeckSpecV3> => {
@@ -153,6 +156,7 @@ export const writePresentationV3 = async (
       warnings: compiled.warnings,
       degradedElements: compiled.degradedElements,
       sourceManifestStatus: 'draft',
+      visualReview: 'not-applicable',
     };
   }
 
@@ -193,5 +197,6 @@ export const writePresentationV3 = async (
     degradedElements: compiled.degradedElements,
     roundtripSummary,
     sourceManifestStatus: 'synced',
+    ...presentationReviewRequired(path),
   };
 };

@@ -4,7 +4,7 @@
 
 import type { SearchLineMatch } from './search';
 import { searchFilesByName } from './searchByName';
-import { parseSizeInput, type FileSearchFilters } from './searchFilters';
+import { parseGlobPatterns, parseSizeInput, type FileSearchFilters } from './searchFilters';
 import { searchWorkspace } from './searchWorkspace';
 
 export type WorkspaceSearchMode = 'text' | 'filename';
@@ -50,12 +50,8 @@ export interface WorkspaceSearchFilterForm {
 }
 
 export function filtersFromForm(form: WorkspaceSearchFilterForm): FileSearchFilters {
-  const include = form.includePattern.trim()
-    ? form.includePattern.split(',').map((s) => s.trim()).filter(Boolean)
-    : undefined;
-  const exclude = form.excludePattern.trim()
-    ? form.excludePattern.split(',').map((s) => s.trim()).filter(Boolean)
-    : undefined;
+  const include = parseGlobPatterns(form.includePattern);
+  const exclude = parseGlobPatterns(form.excludePattern);
   const minSizeBytes = parseSizeInput(form.minSizeInput);
   const maxSizeBytes = parseSizeInput(form.maxSizeInput);
   return {

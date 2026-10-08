@@ -45,6 +45,7 @@ import {
   type CottageMessage,
 } from '../../agent/messages';
 import type { ComposedUserMessage } from '../../chat/userMessageFormat';
+import { submitMessage } from '../../chat/submitMessage';
 import type { ChatAttachment } from '../../chat/attachments';
 import { formatSessionTime, loadSessionSnapshot } from '../../config/chatSessions';
 import {
@@ -132,6 +133,7 @@ const {
 } = storeToRefs(agentStore);
 const emit = defineEmits<{
   (e: 'openSettings'): void;
+  (e: 'openReview'): void;
 }>();
 const activeModelStatus = computed<ActiveModelStatus>(() => {
   // 依赖响应式引用，密钥或配置变化时重算
@@ -255,6 +257,18 @@ const activeRuntimeStatus = computed(() =>
   activeChatId.value ? sessionRuntimeStatus.value[activeChatId.value] : undefined,
 );
 const runtimeActionAnswer = ref('');
+const runtimeRecoverySubmittingSessionId = ref<string | null>(null);
+const runtimeRecoverySubmittingDecision = ref<'resume' | 'cancel' | null>(null);
+const runtimeRecoverySubmitting = computed(
+  () =>
+    Boolean(
+      activeChatId.value &&
+        runtimeRecoverySubmittingSessionId.value === activeChatId.value,
+    ),
+);
+const runtimeRecoveryLoadingDecision = computed(() =>
+  runtimeRecoverySubmitting.value ? runtimeRecoverySubmittingDecision.value : null,
+);
 const genericPendingAction = computed(() => {
   const action = activeRuntimeStatus.value?.pendingAction;
   if (!action || action.kind === 'recovery_decision') return undefined;
@@ -276,10 +290,20 @@ async function handleRuntimeAction(resolution: Record<string, string>) {
   }
 }
 async function handleRuntimeRecovery(decision: 'resume' | 'cancel') {
+  if (runtimeRecoverySubmitting.value) return;
+  const sessionId = activeChatId.value;
+  if (!sessionId) return;
+  runtimeRecoverySubmittingSessionId.value = sessionId;
+  runtimeRecoverySubmittingDecision.value = decision;
   try {
     await agentStore.resolveRunRecovery(decision);
   } catch (error) {
     message.error(error instanceof Error ? error.message : String(error));
+  } finally {
+    if (runtimeRecoverySubmittingSessionId.value === sessionId) {
+      runtimeRecoverySubmittingSessionId.value = null;
+      runtimeRecoverySubmittingDecision.value = null;
+    }
   }
 }
 async function handleRuntimeThaw() {
@@ -452,16 +476,27 @@ async function waitForChatIdle(instance: CottageAgent, timeoutMs = 4000): Promis
     };
   });
 }
-async function handleSend(msg: ComposedUserMessage) {
+async function handleSend(msg: ComposedUserMessage): Promise<boolean> {
+  try {
+    return await acceptMessage(msg);
+  } catch (error) {
+    message.error(error instanceof Error ? error.message : String(error));
+    return false;
+  }
+}
+async function acceptMessage(msg: ComposedUserMessage): Promise<boolean> {
+  const sessionId = activeChatId.value;
+  const workspaceId = workspaceStore.activeWorkspaceId;
   if (!snapshot.value) {
     message.warning(t('common.openWorkspaceFolderFirst'));
-    return;
+    return false;
   }
   let currentChat = chat.value;
   if (!currentChat) {
     await agentStore.ensureChatMounted();
     currentChat = chat.value;
   }
+  if (sessionId !== activeChatId.value || workspaceId !== workspaceStore.activeWorkspaceId) return false;
   if (!currentChat) {
     if (!getLlmConfig()) {
       message.warning(t('chat.needModelToast'));
@@ -470,21 +505,21 @@ async function handleSend(msg: ComposedUserMessage) {
     } else {
       message.warning(t('chat.chatNotReady'));
     }
-    return;
+    return false;
   }
   if (taskRunning.value) {
     message.info(t('chat.taskRunningPauseFirst'));
-    return;
+    return false;
   }
   const pendingAsk = getPendingAsk(currentChat.getSessionId());
   if (pendingAsk) {
     const answer = msg.llmContent.trim();
     if (!answer) {
       message.info(t('chat.enterAnswerFirst'));
-      return;
+      return false;
     }
     resolvePendingAsk(answer, currentChat.getSessionId());
-    return;
+    return true;
   }
   const pendingAskCall = currentChat
     .getPendingInteractionCalls()
@@ -493,13 +528,17 @@ async function handleSend(msg: ComposedUserMessage) {
     const answer = msg.llmContent.trim();
     if (!answer) {
       message.info(t('chat.enterAnswerFirst'));
-      return;
+      return false;
     }
-    void currentChat.resolveInteraction(pendingAskCall.callId, {
+    const request = currentChat.resolveInteraction(pendingAskCall.callId, {
       kind: 'ask_user',
       chosen: answer,
     });
-    return;
+    // The interaction is marked resolved synchronously; a restored Agent may
+    // continue its entire next turn in the returned Promise.
+    const accepted = !currentChat.getPendingInteractionCalls().some((call) => call.callId === pendingAskCall.callId);
+    void request.catch((error) => message.error(error instanceof Error ? error.message : String(error)));
+    return accepted;
   }
   const orchestrator = agentStore.orchestrator;
   if (
@@ -508,12 +547,12 @@ async function handleSend(msg: ComposedUserMessage) {
     orchestrator.humanQuestion
   ) {
     agentStore.answerOrchestrationHuman(msg.llmContent.trim());
-    return;
+    return true;
   }
   if (currentChat.busy) {
     if (stopBeforeSendInProgress.value) {
       message.info(t('chat.stoppingPrev'));
-      return;
+      return false;
     }
     stopBeforeSendInProgress.value = true;
     currentChat.abort();
@@ -521,19 +560,19 @@ async function handleSend(msg: ComposedUserMessage) {
     stopBeforeSendInProgress.value = false;
     if (!idle) {
       message.warning(t('chat.stopRetryLater'));
-      return;
+      return false;
     }
-    if (chat.value !== currentChat) return;
+    if (chat.value !== currentChat || workspaceId !== workspaceStore.activeWorkspaceId) return false;
   }
   const contentToSend = msg.llmContent.trim();
-  if (!contentToSend && !msg.attachments?.length) return;
-  try {
-    const request = currentChat.next(msg);
-    pendingAttachments.value = [];
-    await request;
-  } catch (error) {
-    message.error(error instanceof Error ? error.message : String(error));
-  }
+  if (!contentToSend && !msg.attachments?.length) return false;
+  return submitMessage(currentChat, msg,
+    () => {
+      const sentIds = new Set(msg.attachments?.map((attachment) => attachment.id));
+      pendingAttachments.value = pendingAttachments.value.filter((attachment) => !sentIds.has(attachment.id));
+    },
+    (error) => { message.error(error instanceof Error ? error.message : String(error)); },
+  );
 }
 function handleNewChat() {
   void agentStore.createNewChat().then(() => {
@@ -687,7 +726,7 @@ function handleSetSearchSource(source: SearchSource | null) {
       v-show="!showChatWelcome"
       class="panel-body chat-messages"
     >
-      <StagedReviewBanner v-if="snapshot" />
+      <StagedReviewBanner v-if="snapshot" @open-review="emit('openReview')" />
       <div
         v-if="genericPendingAction"
         class="pending-gate-banner"
@@ -747,11 +786,31 @@ function handleSetSearchSource(source: SearchSource | null) {
           <NText class="pending-gate-banner-message" depth="2">
             {{ t('chat.runtimeRecoveryMessage') }}
           </NText>
+          <NText
+            v-if="runtimeRecoverySubmitting"
+            class="pending-gate-banner-message"
+            depth="3"
+            role="status"
+            aria-live="polite"
+          >
+            {{ t('chat.runtimeRecoveringAction') }}
+          </NText>
           <div class="pending-gate-banner-actions">
-            <ElButton type="primary" size="small" @click="handleRuntimeRecovery('resume')">
+            <ElButton
+              type="primary"
+              size="small"
+              :loading="runtimeRecoveryLoadingDecision === 'resume'"
+              :disabled="runtimeRecoverySubmitting"
+              @click="handleRuntimeRecovery('resume')"
+            >
               {{ t('chat.runtimeResume') }}
             </ElButton>
-            <ElButton size="small" @click="handleRuntimeRecovery('cancel')">
+            <ElButton
+              size="small"
+              :loading="runtimeRecoveryLoadingDecision === 'cancel'"
+              :disabled="runtimeRecoverySubmitting"
+              @click="handleRuntimeRecovery('cancel')"
+            >
               {{ t('chat.runtimeCancel') }}
             </ElButton>
           </div>
@@ -857,7 +916,7 @@ function handleSetSearchSource(source: SearchSource | null) {
         :context-window="contextWindow"
         :context-tokens-percent="contextTokensPercent"
         :attachments="pendingAttachments"
-        @send="handleSend"
+        :submit-message="handleSend"
         @stop="chat?.abort?.()"
         @toggle-tool-group="handleToggleToolGroup"
         @set-search-source="handleSetSearchSource"

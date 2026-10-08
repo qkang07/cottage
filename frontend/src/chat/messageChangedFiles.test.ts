@@ -197,6 +197,20 @@ describe('collectMessageChangedFiles', () => {
     ]);
   });
 
+  it('Word 原位编辑标记修改，渲染只列出生成文件而不列源文档', () => {
+    const files = collectMessageChangedFiles(assistantMessage([
+      call({ name: 'editWord', arguments: '{"path":"docs/template.docx"}', result: '{"outputPath":"docs/report.docx","written":true,"created":false}' }),
+      call({ id: 'render', name: 'renderOfficeDocument', arguments: '{"path":"docs/report.docx"}', result: JSON.stringify({
+        sourcePath: 'docs/report.docx', files: [{ path: 'qa/document.pdf', created: true }, { path: 'qa/page-1.png', created: true }],
+      }) }),
+    ]));
+    expect(files).toEqual([
+      { path: 'docs/report.docx', kind: 'modified' },
+      { path: 'qa/document.pdf', kind: 'generated' },
+      { path: 'qa/page-1.png', kind: 'generated' },
+    ]);
+  });
+
   it('使用工具调用保存的字节基线恢复被覆盖的非文本文件', () => {
     const baseline = {
       kind: 'stored' as const,

@@ -62,3 +62,6 @@ tmp/
 /opencode/
 /opencode-*/
 /reference/
+
+# Downloaded LibreOffice WASM distribution (prepared with pnpm office:wasm).
+/frontend/public/office-wasm/runtime/

@@ -290,8 +290,19 @@ onUnmounted(() => {
 });
 watch(searchQuery, (value) => {
   if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+  searchAbort?.abort();
+  searchRunning.value = false;
+  searchProgress.value = null;
+  searchGroups.value = [];
+  searchSummary.value = null;
+  if (!value.trim()) {
+    debouncedSearchQuery.value = '';
+    return;
+  }
   searchDebounceTimer = setTimeout(() => {
-    debouncedSearchQuery.value = value.trim();
+    if (debouncedSearchQuery.value === value.trim()) {
+      if (searchMode.value) void runExplorerSearch();
+    } else debouncedSearchQuery.value = value.trim();
   }, 300);
 });
 watch(snapshot, () => {
@@ -300,12 +311,14 @@ watch(snapshot, () => {
   void loadDirectory(currentDir.value);
 });
 async function runExplorerSearch() {
+  searchAbort?.abort();
+  searchRunning.value = false;
+  searchProgress.value = null;
   if (!snapshot.value || !debouncedSearchQuery.value) {
     searchGroups.value = [];
     searchSummary.value = null;
     return;
   }
-  searchAbort?.abort();
   const controller = new AbortController();
   searchAbort = controller;
   searchRunning.value = true;
@@ -328,7 +341,7 @@ async function runExplorerSearch() {
       ...filters,
       signal: controller.signal,
       onProgress: (scanned, total) => {
-        searchProgress.value = { scanned, total };
+        if (!controller.signal.aborted) searchProgress.value = { scanned, total };
       },
     });
     if (controller.signal.aborted) return;
@@ -352,6 +365,7 @@ watch(
     searchModeType,
     searchIncludePattern,
     searchExcludePattern,
+    searchFileTypePreset,
     searchMinSizeInput,
     searchMaxSizeInput,
     snapshot,
@@ -365,16 +379,26 @@ function toggleSearchMode() {
   searchMode.value = !searchMode.value;
   if (!searchMode.value) {
     searchAbort?.abort();
+    searchRunning.value = false;
+    searchProgress.value = null;
     searchGroups.value = [];
     searchSummary.value = null;
+  } else {
+    submitExplorerSearch();
   }
 }
-function openSearchResult(path: string) {
-  void workspaceStore.selectFile(path);
+function submitExplorerSearch() {
+  if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+  const nextQuery = searchQuery.value.trim();
+  if (debouncedSearchQuery.value !== nextQuery) debouncedSearchQuery.value = nextQuery;
+  else void runExplorerSearch();
+}
+async function openSearchResult(path: string) {
+  if (!(await workspaceStore.selectFile(path))) return;
   explorerModeStore.closeExplorer();
 }
-function openSearchResultAtLine(path: string, line: number) {
-  void workspaceStore.selectFile(path);
+async function openSearchResultAtLine(path: string, line: number) {
+  if (!(await workspaceStore.selectFile(path))) return;
   explorerModeStore.closeExplorer();
   window.setTimeout(() => {
     window.dispatchEvent(
@@ -521,7 +545,7 @@ function handlePromptOk() {
         return;
       }
       void runAction(async () => {
-        await workspaceStore.renameEntry(from, to);
+        if (!(await workspaceStore.renameEntry(from, to))) return;
         message.success(t('files.renamed'));
       });
       break;
@@ -554,7 +578,7 @@ function confirmDelete() {
 }
 async function executeDelete() {
   await runAction(async () => {
-    await workspaceStore.deletePaths(operationTargets.value);
+    if (!(await workspaceStore.deletePaths(operationTargets.value))) return;
     message.success(t('files.deleted'));
   });
   showDeleteConfirm.value = false;
@@ -628,10 +652,17 @@ async function resetAiChanges() {
   try {
     const targetPath = aiResetTargetPath.value;
     if (targetPath) {
-      await aiChangedStore.resetOne(targetPath);
+      if (!(await aiChangedStore.resetOne(targetPath))) {
+        aiResetTargetPath.value = undefined;
+        return;
+      }
       message.success(t('files.resetFileSuccess'));
     } else {
-      const { failed } = await aiChangedStore.resetAll();
+      const { failed, cancelled } = await aiChangedStore.resetAll();
+      if (cancelled) {
+        aiResetTargetPath.value = undefined;
+        return;
+      }
       if (failed.length) {
         message.warning(t('files.resetSomeFailed', { n: failed.length }));
       } else {
@@ -1186,7 +1217,7 @@ const viewModes = computed((): { value: ExplorerViewMode; icon: typeof AppsOutli
           v-model:max-size-input="searchMaxSizeInput"
           :searching="searchRunning"
           compact
-          @search="runExplorerSearch()"
+          @search="submitExplorerSearch"
         />
         <div class="file-explorer-search-status">
           <NSpin v-if="searchRunning" size="small" />

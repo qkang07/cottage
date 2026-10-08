@@ -79,6 +79,8 @@ const zhCN = {
   },
 
   layout: {
+    panelNavigation: '工作区视图',
+    resetPanels: '拖动或使用方向键调整，双击恢复默认宽度',
     collapseSidebar: '收起侧边栏',
     expandSidebar: '展开侧边栏',
     backToWelcome: '返回欢迎页',
@@ -264,6 +266,15 @@ const zhCN = {
   },
 
   preview: {
+    leaveTitle: '文件有未保存的修改',
+    leaveHint: '是否保存 {path} 的修改？取消后可继续编辑。',
+    discardDraft: '放弃修改',
+    saving: '保存中…',
+    saved: '已保存',
+    saveFailed: '保存失败，修改仍保留',
+    draftUnsaved: '未保存',
+    retrySave: '重试保存',
+    retryLoad: '重新加载',
     addToChat: '添加到聊天窗口',
     selectAll: '全选',
     cut: '剪切',
@@ -347,6 +358,7 @@ const zhCN = {
     sessionInterrupted: '已中断',
     runtimeRecoveryTitle: '运行需要恢复决策',
     runtimeRecoveryMessage: '上一次执行可能在副作用完成前中断。系统不会自动重放不确定操作；确认后可继续接收新指令，或取消本次运行。',
+    runtimeRecoveringAction: '正在处理恢复操作，请稍候。',
     runtimeResume: '确认并继续',
     runtimeCancel: '取消运行',
     runtimeFrozenTitle: '运行已冻结',
@@ -639,6 +651,7 @@ const zhCN = {
   },
 
   staged: {
+    viewChanges: '查看改动',
     title: '批准文件更改',
     createTitle: '批准创建新文件',
     hint: 'Agent 已准备 {n} 个文件更改。你可以批准整个文件，或勾选要保留的变更区域。',
@@ -663,7 +676,7 @@ const zhCN = {
     discardAll: '全部丢弃',
     fileSummary: '共 {n} 个文件',
     bannerTitle: '本回合有改动待审阅',
-    bannerHint: 'Agent 暂存了 {n} 个文件的改动，尚未写入磁盘。可在中间预览区查看逐行 diff，或在此直接处理。',
+    bannerHint: 'Agent 暂存了 {n} 个文件的改动，尚未写入磁盘。点击“查看改动”核对文件内容，再决定是否批准。',
     expandContext: '展开 {n} 行',
     collapseContext: '收起上下文',
   },

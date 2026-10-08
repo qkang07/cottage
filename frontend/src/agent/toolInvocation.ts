@@ -1,4 +1,7 @@
-import type { CottageTool } from '@/agent/runtime/tool';
+import {
+  validateCottageToolInput,
+  type CottageTool,
+} from '@/agent/runtime/tool';
 import type { ZodTypeAny } from 'zod';
 import type { PolicyGate } from '../platform/policy';
 import { evaluateToolPolicy } from '../platform/policy/policyEngine';
@@ -28,9 +31,9 @@ import {
 /**
  * 统一工具调用执行器：agent / script / manual 三类来源共用同一管线，
  * 按来源配置治理强度（黑名单、连续失败循环、审批、trace）。
- * 执行器只做「闸门判定 + 执行 + 结构化 outcome + trace」；
+ * 执行器只做「参数预校验 + 闸门判定 + 执行 + 结构化 outcome + trace」；
  * UI section、runtime tool result、附件注入、diff 卡片留在调用方。
- * 设计文档：docs/tool-invocation-design.md
+ * 设计文档：thoughts/tool-invocation-design.md
  */
 
 export type ToolInvocationSource = 'agent' | 'script' | 'manual';
@@ -242,8 +245,9 @@ export const createUnifiedToolExecutor = (
     const policy = resolvePolicy(req.source);
     const callId = req.callId ?? `${req.source}:${crypto.randomUUID()}`;
     const startedAt = Date.now();
-    const args = (
-      req.args && typeof req.args === 'object' ? req.args : {}
+    const input = req.args ?? {};
+    const rawArgs = (
+      input && typeof input === 'object' && !Array.isArray(input) ? input : {}
     ) as Record<string, unknown>;
 
     const finish = (partial: {
@@ -358,12 +362,16 @@ export const createUnifiedToolExecutor = (
     // 连续失败循环：full 先 check 再执行；record-only 只在执行后写入共享 detector。
     // 相同工具和相同参数的重复调用本身始终允许。
     if (detector && policy.doomLoop === 'full' && !loopRetryApproved) {
-      const pattern = detector.check({ name: req.toolName, args });
+      const pattern = detector.check({ name: req.toolName, args: rawArgs });
       if (pattern) {
         try {
           const verdict = await requestLoopRetryApproval(pattern);
           if (!verdict.allowed) {
-            detector.record({ name: req.toolName, args, status: 'blocked' });
+            detector.record({
+              name: req.toolName,
+              args: rawArgs,
+              status: 'blocked',
+            });
             return finish({
               status: 'doom_loop',
               resultText: `🔁 用户未允许再次执行「${req.toolName}」：${verdict.reason ?? pattern.reason}`,
@@ -380,6 +388,28 @@ export const createUnifiedToolExecutor = (
           });
         }
       }
+    }
+
+    let args: Record<string, unknown>;
+    try {
+      const validated = validateCottageToolInput(
+        tool.name,
+        tool.schema,
+        input,
+      );
+      args = (
+        validated && typeof validated === 'object' && !Array.isArray(validated)
+          ? validated
+          : rawArgs
+      ) as Record<string, unknown>;
+    } catch (error) {
+      if (detector && policy.doomLoop !== 'off') {
+        detector.record({ name: req.toolName, args: rawArgs, status: 'error' });
+      }
+      return finish({
+        status: 'error',
+        resultText: error instanceof Error ? error.message : String(error),
+      });
     }
 
     const planToolGuard = options.getPlanToolGuard?.();
@@ -527,7 +557,7 @@ export const createUnifiedToolExecutor = (
 
     try {
       const output = await tool.invoke(
-        args,
+        input,
         req.signal ? { signal: req.signal } : undefined,
       );
       const { output: outputSansImages, imagePaths } =

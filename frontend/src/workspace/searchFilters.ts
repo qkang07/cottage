@@ -4,6 +4,25 @@
 
 import { matchesAnyGlob } from './search';
 
+/** Commas inside a brace expression belong to that glob, not the list. */
+export function parseGlobPatterns(input: string): string[] | undefined {
+  const patterns: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < input.length; index += 1) {
+    const character = input[index];
+    if (character === '{') depth += 1;
+    else if (character === '}') depth = Math.max(0, depth - 1);
+    else if (character === ',' && depth === 0) {
+      patterns.push(input.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  patterns.push(input.slice(start).trim());
+  const nonEmpty = patterns.filter(Boolean);
+  return nonEmpty.length ? nonEmpty : undefined;
+}
+
 export interface FileSearchFilters {
   /** 包含 glob，如 **\/*.ts */
   include?: string[];

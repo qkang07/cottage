@@ -86,7 +86,7 @@ export const buildDoomLoopSoftWarnMessage = (input: {
   return (
     `疑似工具调用循环（${input.reason}）。` +
     `本次已跳过对「${input.toolName}」的执行（${input.pattern}）。` +
-    `请换参数、换工具，或先总结已有结果再继续；不要用相同方式原样重试。` +
+    `请先逐项检查最近一次完整报错中的字段路径、期望类型和允许值，再换参数、换工具，或总结已有结果；不要用相同方式原样重试。` +
     escalateHint
   );
 };

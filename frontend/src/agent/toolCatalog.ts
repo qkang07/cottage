@@ -8,6 +8,8 @@ export const SPREADSHEET_TOOL_NAMES = [
 export const OFFICE_READ_TOOL_NAMES = ['readWord', 'readPresentation'] as const;
 export const OFFICE_WRITE_TOOL_NAMES = [
   'writeWord',
+  'editWord',
+  'renderOfficeDocument',
   'writePresentation',
   'editPresentation',
   'renderOfficeTemplate',
@@ -236,8 +238,11 @@ export const isOptionalToolEnabled = (
 ): boolean => {
   const names = enabledTools ?? [];
   if (names.includes(name)) return true;
-  // 兼容引入 editPresentation 之前保存的办公能力配置；不静默改写工作区文件。
-  return name === 'editPresentation' && names.includes('writePresentation');
+  // 同一办公能力包的新工具在旧配置上保持可用，不改写保存的用户配置。
+  if (name === 'editPresentation') return names.includes('writePresentation');
+  if (name === 'editWord') return names.includes('writeWord');
+  if (name === 'renderOfficeDocument') return names.includes('writeWord') || names.includes('writePresentation');
+  return false;
 };
 
 export const capabilitiesForEnabledTools = (
@@ -247,6 +252,9 @@ export const capabilitiesForEnabledTools = (
   const expanded = [...enabledTools];
   if (enabledTools.includes('writePresentation') && !enabledTools.includes('editPresentation')) {
     expanded.push('editPresentation');
+  }
+  for (const name of ['editWord', 'renderOfficeDocument'] as const) {
+    if (isOptionalToolEnabled(enabledTools, name) && !expanded.includes(name)) expanded.push(name);
   }
   return getCapabilityRegistry().listForTools(expanded);
 };

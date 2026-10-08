@@ -24,6 +24,8 @@ import {
   type WordRange,
 } from './officeRanges';
 import { workspace } from '../workspace/FileSystemWorkspace';
+import { patchWordParagraphs } from '../domains/office/wordOoxml';
+import { presentationReviewRequired } from '../domains/office/presentationReview';
 import type {
   PresentationDeckSpec,
   PresentationDeckSpecV2,
@@ -98,11 +100,13 @@ export type WordTheme = {
 };
 
 export type WordBlock =
+  | { type: 'title'; text: string }
+  | { type: 'pageBreak' }
   | { type: 'heading'; level: 1 | 2 | 3; text: string }
-  | { type: 'paragraph'; text: string; bold?: boolean }
+  | { type: 'paragraph'; text: string; bold?: boolean; keepNext?: boolean; keepLines?: boolean; pageBreakBefore?: boolean }
   | { type: 'bullet'; items: string[] }
   | { type: 'numbered'; items: string[] }
-  | { type: 'table'; headers?: string[]; rows: string[][] }
+  | { type: 'table'; headers?: string[]; rows: string[][]; columnWidths?: number[] }
   | { type: 'image'; path: string; width?: number; height?: number; alt?: string }
   | { type: 'columns'; count: 2 | 3; children: WordBlock[] };
 
@@ -124,6 +128,7 @@ export type WordWriteInput = {
   theme?: WordTheme;
   header?: WordHeaderOptions;
   footer?: WordFooterOptions;
+  page?: { size?: 'letter' | 'a4'; landscape?: boolean };
 };
 
 export type DocumentWriteContent =
@@ -569,6 +574,7 @@ const paragraphsFromBlocks = (blocks: WordBlock[]): string[] => {
   const out: string[] = [];
   for (const b of blocks) {
     switch (b.type) {
+      case 'title':
       case 'heading':
       case 'paragraph':
         out.push(b.text);
@@ -610,6 +616,9 @@ export const writeWordDocument = async (path: string, content: WordWriteInput) =
 
   const docx = await getDocx();
   const theme = resolveWordTheme(content.theme);
+  const basePage = content.page?.size === 'a4' ? { width: 11906, height: 16838 } : { width: 12240, height: 15840 };
+  const pageSize = content.page?.landscape ? { width: basePage.height, height: basePage.width } : basePage;
+  const bodyWidth = pageSize.width - 2880;
   const blocks: WordBlock[] =
     content.blocks?.length
       ? content.blocks
@@ -646,6 +655,16 @@ export const writeWordDocument = async (path: string, content: WordWriteInput) =
     const children: InstanceType<typeof docx.Paragraph | typeof docx.Table>[] = [];
     for (const block of items) {
       switch (block.type) {
+        case 'title':
+          children.push(new docx.Paragraph({
+            heading: docx.HeadingLevel.TITLE, keepNext: true,
+            spacing: { before: 0, after: 240 },
+            children: [new docx.TextRun({ text: block.text, ...runOpts({ bold: true, size: 40, color: '000000' }) })],
+          }));
+          break;
+        case 'pageBreak':
+          children.push(new docx.Paragraph({ children: [new docx.PageBreak()] }));
+          break;
         case 'heading': {
           const level =
             block.level === 1
@@ -657,11 +676,12 @@ export const writeWordDocument = async (path: string, content: WordWriteInput) =
           children.push(
             new docx.Paragraph({
               heading: level,
+              keepNext: true,
               spacing: { before: 280, after: 120 },
               children: [
                 new docx.TextRun({
                   text: block.text,
-                  ...runOpts({ bold: true, size, color: theme.accent }),
+                  ...runOpts({ bold: true, size, color: '000000' }),
                 }),
               ],
             }),
@@ -671,7 +691,10 @@ export const writeWordDocument = async (path: string, content: WordWriteInput) =
         case 'paragraph':
           children.push(
             new docx.Paragraph({
-              spacing: { after: 160 },
+              spacing: { after: 160, line: 276 },
+              keepNext: block.keepNext,
+              keepLines: block.keepLines,
+              pageBreakBefore: block.pageBreakBefore,
               children: [
                 new docx.TextRun({
                   text: block.text,
@@ -706,15 +729,27 @@ export const writeWordDocument = async (path: string, content: WordWriteInput) =
         case 'table': {
           const headers = block.headers ?? [];
           const rows = block.rows ?? [];
+          const columns = Math.max(headers.length, ...rows.map(row => row.length), 1);
+          const requestedWidths = block.columnWidths;
+          if (requestedWidths && (requestedWidths.length !== columns || requestedWidths.some(w => !Number.isFinite(w) || w <= 0))) throw new Error('table.columnWidths 必须为每列提供正数权重');
+          const weights = requestedWidths ?? Array.from({ length: columns }, () => 1);
+          const totalWeight = weights.reduce((sum, value) => sum + value, 0);
+          const widths = weights.map(weight => Math.floor(bodyWidth * weight / totalWeight));
+          widths[widths.length - 1]! += bodyWidth - widths.reduce((sum, value) => sum + value, 0);
+          if (widths.some(width => !Number.isFinite(width) || width < 120)) throw new Error('表格列过窄，请减少列数或调整 columnWidths 权重');
+          const cellMargins = { top: 100, bottom: 100, left: 120, right: 120 };
           const tableRows: InstanceType<typeof docx.TableRow>[] = [];
           if (headers.length) {
             tableRows.push(
               new docx.TableRow({
-                children: headers.map(
-                  (h) =>
+                tableHeader: true,
+                cantSplit: true,
+                children: Array.from({ length: columns }, (_, i) => headers[i] ?? '').map(
+                  (h, i) =>
                     new docx.TableCell({
                       borders: tableBorders,
-                      width: { size: Math.floor(9000 / Math.max(headers.length, 1)), type: docx.WidthType.DXA },
+                      width: { size: widths[i]!, type: docx.WidthType.DXA },
+                      margins: cellMargins,
                       shading: { type: docx.ShadingType.CLEAR, fill: 'E2E8F0' },
                       children: [
                         new docx.Paragraph({
@@ -732,14 +767,15 @@ export const writeWordDocument = async (path: string, content: WordWriteInput) =
             );
           }
           for (const row of rows) {
-            const cols = Math.max(row.length, headers.length, 1);
+            const cols = columns;
             tableRows.push(
               new docx.TableRow({
                 children: Array.from({ length: cols }, (_, i) => {
                   const text = row[i] ?? '';
                   return new docx.TableCell({
                     borders: tableBorders,
-                    width: { size: Math.floor(9000 / cols), type: docx.WidthType.DXA },
+                    width: { size: widths[i]!, type: docx.WidthType.DXA },
+                    margins: cellMargins,
                     children: [
                       new docx.Paragraph({
                         children: [
@@ -755,7 +791,8 @@ export const writeWordDocument = async (path: string, content: WordWriteInput) =
           if (tableRows.length) {
             children.push(
               new docx.Table({
-                width: { size: 9000, type: docx.WidthType.DXA },
+                width: { size: bodyWidth, type: docx.WidthType.DXA },
+                columnWidths: widths,
                 rows: tableRows,
               }),
             );
@@ -890,7 +927,7 @@ export const writeWordDocument = async (path: string, content: WordWriteInput) =
               font: theme.fontFace,
             }),
           ],
-          tabStops: [{ type: docx.TabStopType.RIGHT, position: 9000 }],
+          tabStops: [{ type: docx.TabStopType.RIGHT, position: bodyWidth }],
         }),
       );
     }
@@ -935,7 +972,8 @@ export const writeWordDocument = async (path: string, content: WordWriteInput) =
 
   const sectionProps: Record<string, unknown> = {
     page: {
-      margin: { top: 720, right: 720, bottom: 720, left: 720 },
+      size: { ...basePage, orientation: content.page?.landscape ? docx.PageOrientation.LANDSCAPE : docx.PageOrientation.PORTRAIT },
+      margin: { top: 1440, right: 1440, bottom: 1440, left: 1440 },
     },
   };
 
@@ -1000,6 +1038,7 @@ export const writeWordDocument = async (path: string, content: WordWriteInput) =
     paragraphCount: paragraphs.length,
     blockCount: blocks.length,
     theme: content.theme?.name ?? 'minimal-light',
+    visualReview: 'required',
   };
 };
 
@@ -1017,6 +1056,7 @@ export const writePresentation = async (
     slideCount: result.slideCount,
     theme: result.theme,
     warnings: result.scene.warnings,
+    ...presentationReviewRequired(path),
   };
 };
 
@@ -1036,7 +1076,7 @@ export const editPresentation = async (
       `PPT 已编辑，但源稿同步失败: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  return { ...result, sourceManifestStatus };
+  return { ...result, sourceManifestStatus, ...presentationReviewRequired(path) };
 };
 
 const normalizeWriteContent = (
@@ -1086,6 +1126,7 @@ const normalizeWriteContent = (
       theme: w.theme,
       header: w.header,
       footer: w.footer,
+      page: w.page,
     };
   }
   if ('version' in content && content.version === 3) {
@@ -1184,11 +1225,10 @@ export const patchWordRange = async (
       `paragraphs 数量应为 ${count}（¶${range.startParagraph}-${range.endParagraph}），实际 ${paragraphs.length}`,
     );
   }
-  const merged = [...all];
-  merged.splice(range.startParagraph - 1, count, ...paragraphs);
-  const result = await writeWordDocument(path, { paragraphs: merged });
+  const result = await patchWordParagraphs(path, all, range.startParagraph, paragraphs);
   return {
     ...result,
+    path,
     patched: true,
     wordRange: range,
     paragraphCount: paragraphs.length,
@@ -1247,7 +1287,7 @@ export const patchPresentationSlide = async (
     op: 'updateSlideNotes', slideIndex: target.slideIndex, notes: patch.notes,
   });
   if (!operations.length) throw new Error('PPT patch 未提供任何修改内容');
-  const result = await editPresentationOoxml(path, operations);
+  const result = await editPresentation(path, operations);
   return {
     ...result,
     patched: true,

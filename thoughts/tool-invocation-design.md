@@ -12,6 +12,11 @@
 > - `invokeManually` 前置失败（JSON / schema）抛 `ManualToolInvokeError`（stage 区分）；执行层失败不抛错，以 outcome.status 返回。
 > - destructive 的 `ElMessageBox.confirm` 二次确认与 policyGate 独立（manual 来源 policyApproval 为 auto-allow，由 UI 承担确认）。
 > - reuseAgent 路径复用旧 executor，其 `listTools` 闭包读到的延后目录为首次创建时的实例（与既有桥行为一致）。
+>
+> 后续加固：
+> - 所有 Zod 工具在 `runtime/tool.ts` 统一执行严格参数校验：拒绝未声明的顶层及嵌套字段，并把缺失字段、错误类型、枚举与范围问题格式化为带字段路径的可操作错误。
+> - `UnifiedToolExecutor` 在 Plan / policy 审批及工作区副作用前预校验参数；失败以 `error` outcome 写入 trace 与 doom-loop detector。`askUser` 的交互特殊路径显式复用同一校验器。
+> - chat / plan / task 三种系统提示共用工具调用纪律：参数错误或连续失败时先阅读完整错误并修正，禁止原样重试。
 
 ## Context
 
@@ -94,6 +99,7 @@ export const createUnifiedToolExecutor: (o: CreateToolExecutorOptions) => Unifie
 | 阶段 | agent | script | manual |
 |---|---|---|---|
 | 黑名单 | 无 | BLOCKED_SCRIPT_TOOL_NAMES | 同 script |
+| 参数校验 | 严格 Zod，审批/副作用前 | 同 agent | JSON 解析预检 + 执行器严格 Zod |
 | 相同工具和参数 | 允许 | 允许 | 允许 |
 | doomLoop | full | record-only（写入共享 detector） | 关 |
 | PlanToolGuard | Plan Mode 启用 | 继承当前 Plan Mode 范围 | 关 |
@@ -105,7 +111,7 @@ export const createUnifiedToolExecutor: (o: CreateToolExecutorOptions) => Unifie
 | trace | round=N | round=0，source:'script'，parentCallId | round=0，source:'manual' |
 | ToolMessage/历史 | CottageAgent 自持 | 无 | 无 |
 
-执行器只做「闸门判定+执行+结构化 outcome+trace」；UI section、ToolMessage、附件注入、diff 卡片永远留在调用方。
+执行器只做「参数预校验+闸门判定+执行+结构化 outcome+trace」；UI section、ToolMessage、附件注入、diff 卡片永远留在调用方。
 
 ### runScript 统一审批
 

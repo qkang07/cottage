@@ -64,6 +64,7 @@ declare module 'vue' {
     PresentationPreview: typeof import('./components/Preview/PresentationPreview.vue')['default']
     PresentationSlideCanvas: typeof import('./components/Preview/PresentationSlideCanvas.vue')['default']
     Preview: typeof import('./components/Preview/Preview.vue')['default']
+    PreviewLeaveDialog: typeof import('./components/Preview/PreviewLeaveDialog.vue')['default']
     ProviderManager: typeof import('./components/Settings/ProviderManager.vue')['default']
     RunScriptCard: typeof import('./components/Chat/RunScriptCard.vue')['default']
     SearchPanel: typeof import('./components/FileBrowser/SearchPanel.vue')['default']

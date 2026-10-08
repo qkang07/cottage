@@ -85,6 +85,8 @@ const enUS: typeof zhCN = {
   },
 
   layout: {
+    panelNavigation: 'Workspace views',
+    resetPanels: 'Drag or use arrow keys to resize; double-click to reset widths',
     collapseSidebar: 'Collapse sidebar',
     expandSidebar: 'Expand sidebar',
     backToWelcome: 'Back to welcome',
@@ -271,6 +273,15 @@ const enUS: typeof zhCN = {
   },
 
   preview: {
+    leaveTitle: 'Unsaved changes',
+    leaveHint: 'Save changes to {path}? Cancel to keep editing.',
+    discardDraft: 'Discard changes',
+    saving: 'Saving…',
+    saved: 'Saved',
+    saveFailed: 'Save failed. Your changes are still here.',
+    draftUnsaved: 'Unsaved',
+    retrySave: 'Retry save',
+    retryLoad: 'Reload',
     addToChat: 'Add to chat',
     selectAll: 'Select all',
     cut: 'Cut',
@@ -354,6 +365,7 @@ const enUS: typeof zhCN = {
     sessionInterrupted: 'Interrupted',
     runtimeRecoveryTitle: 'Recovery decision required',
     runtimeRecoveryMessage: 'The previous executor may have stopped around an uncertain side effect. The runtime will not replay it automatically. Confirm to continue with new instructions, or cancel this run.',
+    runtimeRecoveringAction: 'Processing the recovery decision…',
     runtimeResume: 'Confirm and continue',
     runtimeCancel: 'Cancel run',
     runtimeFrozenTitle: 'Run frozen',
@@ -651,6 +663,7 @@ const enUS: typeof zhCN = {
   },
 
   staged: {
+    viewChanges: 'Review changes',
     title: 'Approve file changes',
     createTitle: 'Approve new file creation',
     hint:
@@ -679,7 +692,7 @@ const enUS: typeof zhCN = {
     fileSummary: '{n} file(s)',
     bannerTitle: 'Changes awaiting review this turn',
     bannerHint:
-      'The Agent staged changes to {n} file(s) that are not yet written to disk. View the line-by-line diff in the center preview, or handle them here.',
+      'The Agent staged changes to {n} file(s) that are not yet written to disk. Select Review changes to inspect the files before approving.',
     expandContext: 'Expand {n} lines',
     collapseContext: 'Collapse context',
   },

@@ -15,6 +15,7 @@
     "eval:deterministic": "node scripts/run-deterministic-evals.mjs",
     "eval:live": "node scripts/run-live-evals.mjs",
     "fonts:pdf": "node scripts/fetch-pdf-fonts.mjs",
+    "office:wasm": "node scripts/fetch-office-wasm.mjs",
     "asbuild": "asc assembly/cosine.ts --target release"
   },
   "dependencies": {

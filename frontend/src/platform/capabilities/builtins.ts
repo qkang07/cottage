@@ -110,6 +110,8 @@ export const BUILTIN_CAPABILITIES: Capability[] = [
     domain: 'office',
     tools: [
       'writeWord',
+      'editWord',
+      'renderOfficeDocument',
       'writePresentation',
       'editPresentation',
       'renderOfficeTemplate',

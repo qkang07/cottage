@@ -1,4 +1,7 @@
-import type { CottageTool } from '@/agent/runtime/tool';
+import {
+  validateCottageToolInput,
+  type CottageTool,
+} from '@/agent/runtime/tool';
 import {
   assertModelRuntimeIdentity,
   assistantResponseMessage,
@@ -1624,6 +1627,10 @@ export class CottageAgent {
         });
 
         runtimeMessages.push(assistantResponseMessage(response));
+        const roundToolImages: Array<{
+          toolName: string;
+          attachments: ChatAttachment[];
+        }> = [];
 
         for (const call of response.toolCalls) {
           if (signal.aborted) {
@@ -1869,7 +1876,11 @@ export class CottageAgent {
                 );
               }
               if (isAskUserTool(toolName)) {
-                const askArgs = call.args as { question?: unknown; options?: unknown };
+                const askArgs = validateCottageToolInput(
+                  toolInstance.name,
+                  toolInstance.schema,
+                  call.args ?? {},
+                ) as { question?: unknown; options?: unknown };
                 const question =
                   typeof askArgs.question === 'string'
                     ? askArgs.question.trim()
@@ -2114,13 +2125,10 @@ export class CottageAgent {
               ? { changeBaselines: callSection.changeBaselines }
               : {}),
           });
-          // 工具图片紧随 tool 消息即时注入本轮上下文，使模型当轮可见
+          // 先收集图片；同一 assistant 消息的其他工具调用还没有结果，
+          // 必须等整轮 tool result 写完后才能注入 user 图片消息。
           if (toolAttachments?.length) {
-            await this.injectToolImagesIntoTurn(
-              toolName,
-              toolAttachments,
-              runtimeMessages,
-            );
+            roundToolImages.push({ toolName, attachments: toolAttachments });
           }
           // 工具结果会进入下一次模型请求；在真实 usage 返回前立即显示估算值。
           this.syncEstimatedRuntimeContext(runtimeMessages);
@@ -2138,6 +2146,10 @@ export class CottageAgent {
           ) {
             planTurnBoundaryReached = true;
           }
+        }
+
+        if (!signal.aborted && roundToolImages.length) {
+          await this.injectToolImagesIntoTurn(roundToolImages, runtimeMessages);
         }
 
         if (planTurnBoundaryReached) {
@@ -2638,22 +2650,25 @@ export class CottageAgent {
    *（OpenAI 协议 tool 消息不支持图片）；模型不支持 vision 时跳过。
    */
   private async injectToolImagesIntoTurn(
-    toolName: string,
-    attachments: readonly ChatAttachment[],
+    batches: readonly { toolName: string; attachments: readonly ChatAttachment[] }[],
     runtimeMessages: CottageModelMessage[],
   ): Promise<void> {
     if (!this.currentModelSupportsVision()) return;
     const imageParts: Array<{ type: 'image'; url: string; mediaType?: string }> = [];
-    for (const att of attachments) {
-      const url = await resolveAttachmentDataUrl(att);
-      if (url) imageParts.push({ type: 'image', url, mediaType: att.mimeType });
+    const notes: string[] = [];
+    for (const batch of batches) {
+      notes.push(toolImagesNoteText(batch.toolName, batch.attachments));
+      for (const att of batch.attachments) {
+        const url = await resolveAttachmentDataUrl(att);
+        if (url) imageParts.push({ type: 'image', url, mediaType: att.mimeType });
+      }
     }
     if (!imageParts.length) return;
     runtimeMessages.push(
       {
         role: 'user',
         content: [
-          { type: 'text', text: toolImagesNoteText(toolName, attachments) },
+          { type: 'text', text: notes.join('\n\n') },
           ...imageParts,
         ],
       },

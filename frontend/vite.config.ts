@@ -197,7 +197,17 @@ export default defineConfig(({ command, mode }): UserConfig => {
   worker: {
     format: 'es',
   },
+  preview: {
+    headers: {
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+    },
+  },
   server: {
+    headers: {
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+    },
     port: 5176,
     https: {},
     host: 'cottage.local',

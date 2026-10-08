@@ -27,6 +27,11 @@ describe('Cottage system prompts', () => {
       expect(prompt).toContain('Agent 核心不依赖浏览器');
       expect(prompt).toContain('受策略约束的 Node 工具端口');
       expect(prompt).toContain('不得臆造工具、权限、命令、执行结果或外部访问');
+      expect(prompt).toContain('工具调用纪律：');
+      expect(prompt).toContain('逐项确认必填项、类型、枚举、范围与嵌套结构');
+      expect(prompt).toContain('完整阅读错误中的字段路径、期望类型、允许值与修正提示');
+      expect(prompt).toContain('禁止不作分析地原样重试');
+      expect(prompt).toContain('同一工具连续失败时，立即暂停重复调用');
       expect(prompt).not.toContain('浏览器隔离 Worker');
       expect(prompt).not.toContain('- - 即使可用 runScript');
     }

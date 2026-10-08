@@ -32,6 +32,7 @@ import VirtualWorkspaceUsage from './VirtualWorkspaceUsage.vue';
 const { t } = useI18n();
 const emit = defineEmits<{
   openSettings: [tab?: string];
+  expandView: [];
 }>();
 const sidebarStore = useSidebarCollapseStore();
 const themeStore = useThemeStore();
@@ -40,6 +41,10 @@ const { isDark } = storeToRefs(themeStore);
 const { snapshot } = storeToRefs(workspaceStore);
 const workspaceName = computed(() => snapshot.value?.rootName ?? '');
 const workspaceFileCount = computed(() => snapshot.value?.files.length ?? 0);
+function expandView(view: 'files' | 'search') {
+  sidebarStore.expandSidebar(view);
+  emit('expandView');
+}
 </script>
 <template>
   <div class="collapsed-sidebar-rail">
@@ -55,7 +60,7 @@ const workspaceFileCount = computed(() => snapshot.value?.files.length ?? 0);
         <ElButton
           text
           class="collapsed-sidebar-btn"
-          @click="sidebarStore.expandSidebar('files')"
+          @click="expandView('files')"
         >
           <template #icon>
             <NIcon :component="ChevronForwardOutline" />
@@ -86,7 +91,7 @@ const workspaceFileCount = computed(() => snapshot.value?.files.length ?? 0);
           <ElButton
             text
             class="collapsed-sidebar-btn"
-            @click="sidebarStore.expandSidebar('files')"
+            @click="expandView('files')"
           >
             <template #icon>
               <NIcon :component="FolderOutline" />
@@ -107,7 +112,7 @@ const workspaceFileCount = computed(() => snapshot.value?.files.length ?? 0);
         <ElButton
           text
           class="collapsed-sidebar-btn"
-          @click="sidebarStore.expandSidebar('search')"
+          @click="expandView('search')"
         >
           <template #icon>
             <NIcon :component="SearchOutline" />
